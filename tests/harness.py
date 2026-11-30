@@ -35,6 +35,35 @@ class GridLimitExceeded(Exception):
     grid: it refuses the write, it does not grow the tab."""
 
 
+class RangeWidthExceeded(Exception):
+    """What Sheets answers (a 400) when a write sends a row wider than the
+    columns its range names, e.g. 12 cells to A2:K12. It refuses the whole
+    write; nothing in the tab changes."""
+
+
+def _column_number(letters):
+    number = 0
+    for ch in letters:
+        number = number * 26 + (ord(ch.upper()) - ord("A") + 1)
+    return number
+
+
+def _cell(ref):
+    """'K12' -> ('K', 12); 'A' -> ('A', None)."""
+    letters = "".join(ch for ch in ref if ch.isalpha())
+    digits = "".join(ch for ch in ref if ch.isdigit())
+    return letters, int(digits) if digits else None
+
+
+def _is_blank(row):
+    return all(cell == "" or cell is None for cell in row)
+
+
+# The worksheet methods that change the tab. fail_on = "*" (or
+# fail_writes = True) makes every one of them fail.
+WRITE_OPS = ("clear", "resize", "update", "append_row", "append_rows", "batch_clear")
+
+
 class FakeWorksheet:
     def __init__(self, title, values, row_count=5000):
         self.title = title
@@ -42,15 +71,34 @@ class FakeWorksheet:
         self.row_count = row_count
         self.ops = []
         self.formulas = []  # cells Sheets would have run instead of storing
-        self.fail_on = None  # an op name that raises instead of running
+        # An op that raises instead of running: an exact op ("update:A2",
+        # "resize"), a method name ("update" = every update), or "*" = every
+        # write. fail_writes = True is the same as fail_on = "*".
+        self.fail_on = None
+        self.fail_writes = False
+        self.sent = []  # (range_name, widest row) for every update() asked for
 
     @property
     def writes(self):
         return [op for op in self.ops if op != "get_all_values"]
 
     def get_all_values(self):
+        """What gspread hands back: the API drops trailing empty cells and
+        trailing empty rows, and gspread pads every row with "" to the
+        widest row. One stray cell in column L makes every row 12 wide."""
         self.ops.append("get_all_values")
-        return [list(r) for r in self.values]
+        rows = [list(r) for r in self.values]
+        while rows and _is_blank(rows[-1]):
+            rows.pop()
+
+        def used(row):
+            n = len(row)
+            while n and (row[n - 1] == "" or row[n - 1] is None):
+                n -= 1
+            return n
+
+        width = max((used(r) for r in rows), default=0)
+        return [r[:width] + [""] * (width - len(r[:width])) for r in rows]
 
     def _typed(self, row, value_input_option):
         """The row as Sheets keeps it. USER_ENTERED reads a string as if it
@@ -70,16 +118,27 @@ class FakeWorksheet:
         return kept
 
     def append_row(self, row, value_input_option=None):
+        self._maybe_fail("append_row")
         self.ops.append("append_row")
         self.values.append(self._typed(row, value_input_option))
 
     def append_rows(self, rows, value_input_option=None):
+        self._maybe_fail("append_rows")
         self.ops.append("append_rows")
         self.values.extend(self._typed(r, value_input_option) for r in rows)
 
     def _maybe_fail(self, op):
-        if self.fail_on == op:
+        method = op.split(":")[0]
+        if (self.fail_writes or self.fail_on == "*") and method in WRITE_OPS:
             raise RuntimeError(f"{op} failed")
+        if self.fail_on is not None and (self.fail_on == op or self.fail_on == method):
+            raise RuntimeError(f"{op} failed")
+
+    def _drop_trailing_blank_rows(self):
+        """A cell written as "" is simply empty in Sheets, so blank rows at
+        the bottom are not rows at all."""
+        while self.values and _is_blank(self.values[-1]):
+            self.values.pop()
 
     def clear(self):
         self._maybe_fail("clear")
@@ -92,16 +151,36 @@ class FakeWorksheet:
         self.row_count = rows
 
     def update(self, *, range_name, values, value_input_option=None):
+        self.sent.append((range_name, max((len(r) for r in values), default=0)))
         self._maybe_fail(f"update:{range_name.split(':')[0]}")
-        first = int("".join(ch for ch in range_name.split(":")[0] if ch.isdigit())) - 1
+        start, _, end = range_name.partition(":")
+        start_col, start_row = _cell(start)
+        first = (start_row or 1) - 1
+        if end:
+            end_col, _ = _cell(end)
+            width = _column_number(end_col) - _column_number(start_col) + 1
+            widest = max((len(r) for r in values), default=0)
+            if widest > width:
+                raise RangeWidthExceeded(
+                    f"Requested writing within range [{range_name}], but tried writing to column "
+                    f"{widest - width} past its end")
         if first + len(values) > self.row_count:
             raise GridLimitExceeded(f"{range_name} exceeds grid limits. Max rows: {self.row_count}")
         self.ops.append(f"update:{range_name}")
         while len(self.values) < first + len(values):
             self.values.append([])
+        col = _column_number(start_col) - 1
         for offset, row in enumerate(values):
-            self.values[first + offset] = self._typed(row, value_input_option)
-
+            # Cell by cell, as Sheets does: cells the write does not reach
+            # (past the row's end, or left of the range) keep what they had.
+            old = list(self.values[first + offset])
+            old += [""] * (col - len(old))
+            typed = self._typed(row, value_input_option)
+            old += [""] * (col + len(typed) - len(old))
+            # A null cell is SKIPPED, as Sheets does: the cell keeps what it had.
+            typed = [old[col + j] if cell is None else cell for j, cell in enumerate(typed)]
+            self.values[first + offset] = old[:col] + typed + old[col + len(typed):]
+        self._drop_trailing_blank_rows()
 
 class FakeSpreadsheet:
     def __init__(self, tabs):

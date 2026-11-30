@@ -21,7 +21,12 @@ that fix, duplicated here on purpose for the same reason _get()'s retry
 policy is duplicated in wnba_playbyplay_live.py.
 
 authorize() returns an ordinary gspread client whose single HTTP choke
-point is wrapped in backoff. Every read and write in gspread funnels
+point is wrapped in backoff, and which gives up on a request that hangs.
+Retried, for reads (GET) and range writes (PUT) only: a 429 or 5xx from
+Sheets -- including the HTML 502/503 pages Google's front end sends, which
+gspread reports with code -1 -- a dropped connection, a timeout or a body
+cut off mid-read from `requests`, and a failed token refresh from
+google-auth. An append (POST) is never retried; see _RETRYABLE_METHODS. Every read and write in gspread funnels
 through that one method, so one wrapper covers the whole surface and
 callers keep using the normal gspread API.
 
@@ -29,7 +34,9 @@ callers keep using the normal gspread API.
     client = sheets.authorize(creds)
 """
 
+import google.auth.exceptions
 import gspread
+import requests as _requests
 from tenacity import (
     retry,
     retry_if_exception,
@@ -43,17 +50,41 @@ from tenacity import (
 _RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 
 
+# How long one request may wait on Google before `requests` gives up with a
+# Timeout, which is retried like a 5xx. Without it a hung request waits until
+# the cycle's 20-minute poll ceiling kills the whole poll. A normal Sheets
+# call answers in well under a second; 60s is far past a slow one.
+REQUEST_TIMEOUT_SECONDS = 60
+
+
 def _status_code(exc):
-    """gspread has moved this around between majors -- 6.x sets both
-    APIError.code and APIError.response, older versions only the latter."""
-    code = getattr(exc, "code", None)
-    if isinstance(code, int):
-        return code
+    """The HTTP status of a failed request, or None.
+
+    The response's own status first: gspread 6 sets APIError.code to -1
+    when the error body is not JSON, which is what Google's front end sends
+    with a 502 or 503, so .code alone would hide exactly the transient
+    errors this exists for. .code is the fallback, and only a real one."""
     resp = getattr(exc, "response", None)
-    return getattr(resp, "status_code", None)
+    status = getattr(resp, "status_code", None)
+    if isinstance(status, int):
+        return status
+    code = getattr(exc, "code", None)
+    if isinstance(code, int) and code > 0:
+        return code
+    return None
 
 
 def _is_retryable(exc):
+    # A dropped connection, a timeout, or an answer cut off mid-body
+    # (ChunkedEncodingError) never gave us Sheets' full answer; neither did
+    # a token refresh that failed on the network (google-auth's
+    # TransportError, raised before the request is sent). For a GET or a
+    # PUT, sending it again is safe. (gspread sends through the plain
+    # `requests` library, not curl_cffi.)
+    if isinstance(exc, (_requests.exceptions.ConnectionError, _requests.exceptions.Timeout,
+                        _requests.exceptions.ChunkedEncodingError,
+                        google.auth.exceptions.TransportError)):
+        return True
     return isinstance(exc, gspread.exceptions.APIError) and _status_code(exc) in _RETRYABLE_STATUS
 
 
@@ -97,15 +128,22 @@ class ReadOnlyViolation(RuntimeError):
 
 
 def authorize(creds, read_only=False):
-    """gspread.authorize(), plus retry on quota and transient errors.
+    """gspread.authorize(), plus a request timeout and retry on quota and
+    transient errors: a 429 or 5xx (JSON or HTML body), a dropped
+    connection, a timeout, a body cut off mid-read, or a failed token
+    refresh.
 
     5 attempts with ~5s/10s/20s/40s jittered backoff. The read quota is
     per *minute*, so the point of the long tail is to still be trying once
     the window has rolled over rather than to retry quickly.
 
-    The polling loop sleeps 300s between runs, so even a full 5-attempt
-    backoff finishes comfortably inside one poll interval -- a retried run
-    delays the next poll's start, it never overlaps it.
+    Worst case for ONE request: 5 attempts of up to 60s each (the request
+    timeout) plus about 75s of backoff -- about 6 minutes. A poll sends a
+    dozen or so retryable requests, so a poll in which Sheets keeps
+    failing can run far past the 300s between polls; the cycle stops a
+    poll after 20 minutes (POLL_TIMEOUT_SECONDS in
+    wnba_playbyplay_cycle.py). A retried run delays the next poll's start;
+    polls run one after the other, so it never overlaps it.
 
     Only GET and PUT are retried -- see _RETRYABLE_METHODS. Retrying an
     append can duplicate a row Google already committed before it returned
@@ -117,6 +155,12 @@ def authorize(creds, read_only=False):
     still holds if a new write is ever added without that branch.
     """
     client = gspread.authorize(creds)
+
+    # gspread 6: client.set_timeout() sets http_client.timeout, which every
+    # request passes to requests. Older clients without it keep no timeout.
+    set_timeout = getattr(client, "set_timeout", None)
+    if callable(set_timeout):
+        set_timeout(REQUEST_TIMEOUT_SECONDS)
 
     # gspread 6 moved transport onto client.http_client; 5.x kept
     # request() on the client itself. Wrap whichever one is really there.

@@ -4,7 +4,7 @@ LIVE PLAY BY PLAY -- ONE CYCLE, EVERY LEAGUE
 live-playbyplay.yml's loop calls this instead of calling the watcher
 directly, so that one job covers every league in leagues.py:
 
-    python wnba_playbyplay_cycle.py gate   # exit 0 = poll, 1 = skip
+    python wnba_playbyplay_cycle.py gate   # exit 0 = poll, 78 = skip, else crashed
     python wnba_playbyplay_cycle.py poll   # one poll of each league
 
 The rules it exists to keep:
@@ -29,9 +29,10 @@ The rules it exists to keep:
     and still end the run red.
 
   - THE GATE PASSES IF EITHER LEAGUE HAS A RELEVANT GAME, and a crash
-    while deciding means "poll". The workflow reads any non-zero exit
-    from the gate step as "skip", on a run that still reports green --
-    see wnba_playbyplay_gate.py.
+    while deciding means "poll". "Skip" is its own exit code
+    (SKIP_EXIT_CODE), never 1: any other non-zero exit means the gate
+    itself crashed, and the workflow ends that run red instead of
+    reading it as "skip".
 
 In a dry run (FIRSTIQ_DRY_RUN, see wnba_playbyplay_live.py) `poll` looks
 at every league whatever the gate says, so the output always shows both.
@@ -45,19 +46,30 @@ import leagues
 import wnba_playbyplay_gate as gate
 import wnba_playbyplay_live as live
 
+# `gate` exits 0 for "poll" and this for "skip". It must not be 1: Python
+# exits 1 on ANY uncaught error, a broken import at load included, and a
+# crash must never read as "skip" (a green run with the watcher off).
+# live-playbyplay.yml tests for this number; wnba_playbyplay_gate.py uses
+# the same value. Any other non-zero exit means the gate crashed.
+SKIP_EXIT_CODE = 78
+
 # Beside this file, wherever the job's working directory is.
 WATCHER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wnba_playbyplay_live.py")
 
-# A poll normally takes well under a minute. The Sheets client has no
-# timeout of its own, so without a ceiling one hung request would hold the
-# other league (and the whole loop) until the job's time limit, which also
-# skips the hand-off.
+# A poll normally takes well under a minute. Each Sheets request now gives
+# up after sheets.REQUEST_TIMEOUT_SECONDS and is retried, but this ceiling
+# is still what stops anything else that hangs from holding the other
+# league (and the whole loop) until the job's time limit, which also skips
+# the hand-off.
 #
-# 20 minutes, so that a poll which is merely slow is never cut off: one that
-# rewrites the tab sends 13 retryable requests, and if every one of them ran
-# its full backoff (about 75s each, sheets.py) it would take about 16
-# minutes. Stopping a poll between its clear() and its rows landing leaves
-# the tab empty, so the ceiling must sit past that, not inside it.
+# 20 minutes. One Sheets request can take up to about 6 minutes before it
+# gives up (sheets.py: 5 attempts of up to 60s each, plus about 75s of
+# backoff), and a poll that rewrites the tab sends about a dozen retryable
+# requests, so a poll in which Sheets keeps failing can exceed any ceiling
+# that is not hours long. The ceiling is therefore only a guard against a
+# stuck poll, not a bound on a slow one. Stopping a poll is safe: the
+# rewrite is one write with no clear() before it, so a poll cut off
+# mid-write leaves the tab as it was or fully rewritten, never empty.
 #
 # live-playbyplay.yml's job limit allows for both leagues hitting this in
 # the final cycle (265 + 2 x 20 minutes) and still running the hand-off.
@@ -93,7 +105,8 @@ def poll():
             ).returncode
         except subprocess.TimeoutExpired:
             print(f"The {league.name} poll was stopped after {POLL_TIMEOUT_SECONDS}s without finishing. "
-                  f"If it was mid-rewrite, check the 'Play By Play' tab.")
+                  f"Its 'Play By Play' rewrite is a single write, so the tab is as it was or fully "
+                  f"rewritten; the next poll picks up anything it missed.")
             code = 1
         except Exception as e:
             print(f"Could not start the {league.name} poll: {type(e).__name__}")
@@ -115,7 +128,7 @@ def main(argv):
         if relevant:
             raise SystemExit(0)
         print("Nothing relevant in any league -- skipping.")
-        raise SystemExit(1)
+        raise SystemExit(SKIP_EXIT_CODE)
     if argv == ["poll"]:
         raise SystemExit(poll())
     raise SystemExit("usage: python wnba_playbyplay_cycle.py gate|poll")

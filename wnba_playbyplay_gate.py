@@ -15,8 +15,12 @@ workflow branches on:
   0 (poll)  -- at least one of today's real, regular-season games is live,
                tips off within LOOKAHEAD_MINUTES, or finished recently
                enough to still need capturing.
-  1 (skip)  -- nothing relevant is happening; the hourly check-in can exit
+  78 (skip) -- nothing relevant is happening; the hourly check-in can exit
                near-instantly instead of burning ~4.5h for no reason.
+               (SKIP_EXIT_CODE, the same as wnba_playbyplay_cycle.py's.)
+  anything else -- the gate crashed. Never 1 for "skip": Python exits 1 on
+               any uncaught error, a broken import included, and the
+               workflow fails the run on a crash rather than skipping.
 
 The workflow calls this twice: once before starting the poll loop, and again
 between poll cycles so the loop can stop as soon as the slate is over
@@ -38,9 +42,10 @@ repo has no GitHub Actions minutes budget concern (see
 wnba_playbyplay_live.py's module docstring), so an unnecessary poll costs
 nothing, while a wrongly-skipped one could silently miss a live game. Note
 that the fail-open guard wraps the whole decision, not just the scoreboard
-fetch: an unhandled shape change anywhere in here would otherwise exit
-non-zero, which the workflow reads as "skip" -- a silent no-op on a run that
-still reports green.
+fetch: an unhandled shape change anywhere in here would otherwise crash
+the gate, which ends the run red with no poll at all rather than polling.
+(A crash used to exit 1, the same code as "skip", which read as a silent
+no-op on a run that still reported green; "skip" is now 78 for that reason.)
 
 Reuses get_todays_events() and the league's real teams from
 wnba_playbyplay_live.py rather than re-implementing the ESPN scoreboard
@@ -55,6 +60,11 @@ wnba_playbyplay_cycle.py, which passes each league in here in turn.
 from datetime import datetime, timezone
 
 import wnba_playbyplay_live as live
+
+# Exit code for "skip" when run directly. The same value as
+# wnba_playbyplay_cycle.SKIP_EXIT_CODE (not imported from there: that module
+# imports this one). Never 1, which is what any uncaught error exits with.
+SKIP_EXIT_CODE = 78
 
 # Must comfortably exceed the cron interval, or there is a systematic blind
 # window before every tip. With hourly firings and a 15-minute lookahead, a
@@ -142,4 +152,4 @@ if __name__ == "__main__":
         print("A game is live, starting soon, or recently finished -- polling.")
         raise SystemExit(0)
     print("Nothing relevant right now -- skipping this hour's run.")
-    raise SystemExit(1)
+    raise SystemExit(SKIP_EXIT_CODE)
