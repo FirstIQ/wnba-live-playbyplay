@@ -18,6 +18,7 @@ http_client.request plays a script. Tenacity's sleeps are recorded, not slept.
     pip install pytest && python -m pytest tests/ -q
 """
 
+import google.auth.exceptions
 import gspread
 import pytest
 import requests
@@ -104,6 +105,8 @@ TRANSIENT = {
     "connection-error": lambda: requests.exceptions.ConnectionError("Connection aborted."),
     "read-timeout": lambda: requests.exceptions.ReadTimeout("Read timed out. (read timeout=60)"),
     "timeout": lambda: requests.exceptions.Timeout("timed out"),
+    "chunked-encoding": lambda: requests.exceptions.ChunkedEncodingError("Connection broken: IncompleteRead"),
+    "auth-transport": lambda: google.auth.exceptions.TransportError("token refresh: connection reset"),
 }
 
 
@@ -137,6 +140,8 @@ POST_FAILURES = {
     "html-502": lambda: html_error(502),
     "connection-error": lambda: requests.exceptions.ConnectionError("Connection aborted."),
     "read-timeout": lambda: requests.exceptions.ReadTimeout("Read timed out."),
+    "chunked-encoding": lambda: requests.exceptions.ChunkedEncodingError("Connection broken: IncompleteRead"),
+    "auth-transport": lambda: google.auth.exceptions.TransportError("token refresh: connection reset"),
 }
 
 

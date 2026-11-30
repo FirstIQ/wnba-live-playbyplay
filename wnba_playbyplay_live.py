@@ -482,7 +482,11 @@ def fetch_game_data(event_id):
         home_score = play.get("homeScore", "")
         text = play.get("text", "")
         is_score = counts_as_score(play, team_id_to_name)
-        rows.append((period, clock_display, seconds_remaining, team_name, away_score, home_score, text, "Y" if is_score else "N"))
+        # No None in a row: Sheets SKIPS a null in values.update and keeps
+        # the cell's old content -- another game's value, with no clear().
+        rows.append(tuple("" if cell is None else cell for cell in (
+            period, clock_display, seconds_remaining, team_name, away_score, home_score, text,
+            "Y" if is_score else "N")))
         max_score["away"] = max(max_score["away"], _int_or_none(away_score) or 0)
         max_score["home"] = max(max_score["home"], _int_or_none(home_score) or 0)
         if is_score:
@@ -508,34 +512,65 @@ def fetch_game_data(event_id):
     return rows, fully_captured, first_basket
 
 
-def check_starts_from_nil_nil(plays, team_id_to_name, side_ids):
-    """Raises UntrustedFeed unless the running score, in game order, starts
-    from 0-0. Before the first counted score no play may show either side
-    above 0; at it, the other side must still be at 0 and the scorer's side
-    no higher than the play is worth. A blank or unreadable score counts as
-    0, so a made shot that shows 0-0 (ESPN sometimes fills the running
-    score in later) is accepted."""
+def in_entry_order(plays):
+    """The same plays as in_game_order() (period 1, readable clock), in
+    ESPN's ENTRY order: sequenceNumber, falling back to array position."""
+    keyed = []
+    for i, play in enumerate(plays):
+        if play.get("period", {}).get("number") != 1:
+            continue
+        if parse_clock_to_seconds(play.get("clock", {}).get("displayValue", "")) is None:
+            continue
+        sequence = _int_or_none(play.get("sequenceNumber"))
+        keyed.append(((sequence if sequence is not None else i, i), play))
+    return [play for _, play in sorted(keyed, key=lambda kp: kp[0])]
+
+
+def _nil_nil_problem(ordered_plays, team_id_to_name, side_of):
+    """Why the running score in this order does not start from 0-0, or None
+    if it does. See check_starts_from_nil_nil."""
     def score(play, side):
         return _int_or_none(play.get(f"{side}Score")) or 0
 
-    side_of = {team_id: side for side, team_id in side_ids.items()}
-    for play in in_game_order(plays):
+    for play in ordered_plays:
         if not counts_as_score(play, team_id_to_name):
             for side in ("away", "home"):
                 if score(play, side) > 0:
-                    raise UntrustedFeed(f"running score shows the {side} team with {score(play, side)} "
-                                        f"point(s) before the game's first score")
+                    return (f"running score shows the {side} team with {score(play, side)} "
+                            f"point(s) before the game's first score")
             continue
         scorer = side_of.get(play.get("team", {}).get("id"))
         other = "home" if scorer == "away" else "away"
         value = _int_or_none(play.get("scoreValue")) or 0
         if score(play, other) > 0:
-            raise UntrustedFeed(f"at the game's first score the {other} team already shows "
-                                f"{score(play, other)} point(s)")
+            return f"at the game's first score the {other} team already shows {score(play, other)} point(s)"
         if score(play, scorer) > value:
-            raise UntrustedFeed(f"the game's first score is worth {value} but shows the {scorer} team "
-                                f"with {score(play, scorer)}")
+            return f"the game's first score is worth {value} but shows the {scorer} team with {score(play, scorer)}"
+        return None
+    return None
+
+
+def check_starts_from_nil_nil(plays, team_id_to_name, side_ids):
+    """Raises UntrustedFeed unless the running score starts from 0-0. Before
+    the first counted score no play may show either side above 0; at it,
+    the other side must still be at 0 and the scorer's side no higher than
+    the play is worth. A blank or unreadable score counts as 0, so a made
+    shot that shows 0-0 (ESPN sometimes fills the running score in later)
+    is accepted.
+
+    The rule is checked in game (clock) order AND in ESPN's entry order,
+    and the feed is rejected only when BOTH fail. ESPN numbers the running
+    score as plays are ENTERED: a free throw at 11:16 entered after a
+    layup at 10:20 shows the score as of its entry, so in clock order it
+    is a first score with the other side already on the board. Checking
+    clock order alone would reject that real game on every poll."""
+    side_of = {team_id: side for side, team_id in side_ids.items()}
+    in_clock_order = _nil_nil_problem(in_game_order(plays), team_id_to_name, side_of)
+    if in_clock_order is None:
         return
+    if _nil_nil_problem(in_entry_order(plays), team_id_to_name, side_of) is None:
+        return
+    raise UntrustedFeed(in_clock_order)
 
 
 def get_or_create_tab(spreadsheet, sheet_name, header, dry_run=False):
@@ -812,11 +847,13 @@ def main():
                 print(f"    First-basket row for {event_id} is no longer on '{FB_SHEET_NAME}' -- "
                       f"not correcting it.")
                 continue
-            saved = list(current_fb[index]) + [""] * len(FB_HEADER)
-            row = [*saved[:3], *cells, saved[10]]
             sheet_row = index + 2  # the header is row 1
             print(f"Correcting Live First Basket row {sheet_row} ({event_id}).")
-            fb_ws.update(range_name=f"A{sheet_row}:K{sheet_row}", values=typed_as_text([row]),
+            # Player..Clock (D:J) only. Event ID, Date, Matchup and Captured
+            # At are not sent, so Sheets does not re-type them (a USER_ENTERED
+            # date read back as text and written again could change).
+            fb_ws.update(range_name=f"D{sheet_row}:J{sheet_row}",
+                         values=typed_as_text([["" if c is None else c for c in cells]]),
                          value_input_option="USER_ENTERED")
 
     if updates:
@@ -855,7 +892,10 @@ def main():
         width = len(PBP_HEADER)
         kept_rows = [list(r[:width]) for r in current_rows
                      if any(cell != "" for cell in r[:width]) and r[0] not in updates]
-        all_rows = kept_rows + [row for rows in updates.values() for row in rows]
+        # No None reaches the write: Sheets skips a null and keeps the old
+        # cell, which (no clear()) can be another game's value.
+        all_rows = [["" if cell is None else cell for cell in row]
+                    for row in kept_rows + [row for rows in updates.values() for row in rows]]
         counts = (f"{len(all_rows)} data row(s) ({len(kept_rows)} kept, "
                   f"{len(all_rows) - len(kept_rows)} for {len(updates)} updated game(s))")
 
@@ -908,7 +948,9 @@ def main():
             # Assert the rewrite did what it claimed: every consumer
             # downstream reads a short tab as "these games have no plays"
             # rather than as an error.
-            written = len(pbp_ws.get_all_values()) - 1
+            # Only rows with something in A:K count: a stray cell right of K
+            # below the new end keeps its row in gspread's read-back.
+            written = sum(1 for r in pbp_ws.get_all_values()[1:] if any(c != "" for c in r[:width]))
 
             # One line per league per rewrite, to measure it: the NBA brings
             # about 4x the WNBA's games.

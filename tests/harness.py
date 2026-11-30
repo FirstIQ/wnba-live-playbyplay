@@ -176,6 +176,9 @@ class FakeWorksheet:
             old = list(self.values[first + offset])
             old += [""] * (col - len(old))
             typed = self._typed(row, value_input_option)
+            old += [""] * (col + len(typed) - len(old))
+            # A null cell is SKIPPED, as Sheets does: the cell keeps what it had.
+            typed = [old[col + j] if cell is None else cell for j, cell in enumerate(typed)]
             self.values[first + offset] = old[:col] + typed + old[col + len(typed):]
         self._drop_trailing_blank_rows()
 

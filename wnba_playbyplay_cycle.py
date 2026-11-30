@@ -62,13 +62,14 @@ WATCHER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wnba_playbyp
 # league (and the whole loop) until the job's time limit, which also skips
 # the hand-off.
 #
-# 20 minutes, so that a poll which is merely slow is never cut off: one that
-# rewrites the tab sends about a dozen retryable requests, and if every one
-# of them ran its full backoff (about 75s each, sheets.py) it would take
-# about 16 minutes. The rewrite is one write with no clear() before it, so
-# stopping a poll mid-rewrite leaves the tab as it was or fully rewritten,
-# never empty -- but a stopped poll is still wasted work, so the ceiling
-# sits past a slow poll, not inside it.
+# 20 minutes. One Sheets request can take up to about 6 minutes before it
+# gives up (sheets.py: 5 attempts of up to 60s each, plus about 75s of
+# backoff), and a poll that rewrites the tab sends about a dozen retryable
+# requests, so a poll in which Sheets keeps failing can exceed any ceiling
+# that is not hours long. The ceiling is therefore only a guard against a
+# stuck poll, not a bound on a slow one. Stopping a poll is safe: the
+# rewrite is one write with no clear() before it, so a poll cut off
+# mid-write leaves the tab as it was or fully rewritten, never empty.
 #
 # live-playbyplay.yml's job limit allows for both leagues hitting this in
 # the final cycle (265 + 2 x 20 minutes) and still running the hand-off.

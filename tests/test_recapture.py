@@ -161,9 +161,10 @@ def test_a_late_entry_corrected_in_period_one_reaches_both_tabs(monkeypatch):
     assert row[3:10] == fresh_fb[0][3:10]
     # ...Event ID, Date, Matchup and Captured At as poll 1 wrote them.
     assert row[:3] == first[0][:3] and row[10] == first[0][10]
-    # One update of that row's own range, typed as a person would.
-    assert fb_ws.writes[len(fb_writes_before):] == ["update:A2:K2"]
-    assert fb_updates == [("A2:K2", "USER_ENTERED")]
+    # One update of that row's Player..Clock cells only, typed as a person
+    # would: the cells it keeps are not sent, so they are not re-typed.
+    assert fb_ws.writes[len(fb_writes_before):] == ["update:D2:J2"]
+    assert fb_updates == [("D2:J2", "USER_ENTERED")]
 
     assert rows_for(world, "Play By Play") == rows_for(fresh, "Play By Play")
 
@@ -385,3 +386,59 @@ def test_a_clock_sheets_hands_back_as_a_time_is_not_a_correction(monkeypatch):
 
     assert summary_url() in world.fetched
     assert fb_ws.writes == before
+
+
+# Review round 1 ----------------------------------------------------------
+
+
+def test_a_late_score_with_an_entry_order_running_score_is_captured(monkeypatch, capsys):
+    """ESPN numbers the running score in ENTRY order: the 11:16 free throw,
+    entered after the 10:20 layup, shows the score as of its entry (3-3).
+    In clock order it is the first score with the away side already on 3;
+    in entry order the feed starts from 0-0, so it is accepted."""
+    feed = summary(CON, ATL, [jump_ball(), con_three(away=3, home=0, seq=10),
+                              atl_basket(away=3, home=2, seq=11),
+                              dict(atl_free_throw(seq=30), awayScore=3, homeScore=3)])
+    world = world_for(feed).run(monkeypatch)
+
+    assert "Feed rejected" not in capsys.readouterr().out
+    assert [r[9] for r in rows_for(world, "Play By Play")] == [
+        "Jump ball won by Atlanta", "Atl Free Thrower makes free throw 1 of 2", "Con Shooter makes 25-foot three"]
+    assert [r[3:6] for r in rows_for(world, "Live First Basket")] == [["Atl Free Thrower", "a1", "Atlanta Dream"]]
+
+
+def test_a_null_from_espn_never_leaves_another_rows_value_in_a_cell(monkeypatch):
+    """Sheets SKIPS a null in values.update and keeps the old cell, and the
+    rewrite has no clear() before it. Today's game was saved above an
+    earlier game, so its new rows land where other content was."""
+    stale = [EID, "2026-09-17", MATCHUP, "1", "11:30", "690", "Atlanta Dream", "9", "9", "stale play", "N"]
+    earlier = ["399", "2026-09-16", "MIN @ PHX", "1", "9:41", "581", "Phoenix Mercury", "7", "7", "old make", "Y"]
+    tabs = {"Play By Play": [live.PBP_HEADER, stale, list(stale), list(stale), earlier, list(earlier)],
+            "Live First Basket": [live.FB_HEADER]}
+    nulls = dict(jump_ball(), awayScore=None, homeScore=None, text=None)
+    world = world_for(summary(CON, ATL, [nulls, con_three(), atl_basket()]), tabs=tabs).run(monkeypatch)
+
+    values = world.tab("Play By Play")
+    assert not any(c is None for r in values for c in r)
+    assert rows_for(world, "Play By Play")[0][7:10] == ["", "", ""]
+    assert not any("stale play" in r for r in values)
+    assert sum(1 for r in values if "old make" in r) == 2
+
+    as_sheet_text(world)
+    before = writes(world, "Play By Play")
+    world.run(monkeypatch)
+    assert writes(world, "Play By Play") == before
+
+
+def test_a_stray_cell_right_of_k_does_not_count_as_a_written_row(monkeypatch, capsys):
+    """Below the new end, the rewrite blanks A:K; a note in column L stays
+    and gspread still reads that row back."""
+    blank = [""] * 11
+    stray = blank + ["note"]
+    tabs = {"Play By Play": [live.PBP_HEADER, blank, blank, blank, blank, stray],
+            "Live First Basket": [live.FB_HEADER]}
+    world_for(as_first_entered(), tabs=tabs).run(monkeypatch)
+
+    out = capsys.readouterr().out
+    assert "read back 3" in out
+    assert "WARNING" not in out

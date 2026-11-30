@@ -24,8 +24,9 @@ authorize() returns an ordinary gspread client whose single HTTP choke
 point is wrapped in backoff, and which gives up on a request that hangs.
 Retried, for reads (GET) and range writes (PUT) only: a 429 or 5xx from
 Sheets -- including the HTML 502/503 pages Google's front end sends, which
-gspread reports with code -1 -- and a dropped connection or a timeout from
-`requests`. An append (POST) is never retried; see _RETRYABLE_METHODS. Every read and write in gspread funnels
+gspread reports with code -1 -- a dropped connection, a timeout or a body
+cut off mid-read from `requests`, and a failed token refresh from
+google-auth. An append (POST) is never retried; see _RETRYABLE_METHODS. Every read and write in gspread funnels
 through that one method, so one wrapper covers the whole surface and
 callers keep using the normal gspread API.
 
@@ -33,6 +34,7 @@ callers keep using the normal gspread API.
     client = sheets.authorize(creds)
 """
 
+import google.auth.exceptions
 import gspread
 import requests as _requests
 from tenacity import (
@@ -73,10 +75,15 @@ def _status_code(exc):
 
 
 def _is_retryable(exc):
-    # A dropped connection or a timeout never reached Sheets' answer; for a
-    # GET or a PUT, sending it again is safe. (gspread sends through the
-    # plain `requests` library, not curl_cffi.)
-    if isinstance(exc, (_requests.exceptions.ConnectionError, _requests.exceptions.Timeout)):
+    # A dropped connection, a timeout, or an answer cut off mid-body
+    # (ChunkedEncodingError) never gave us Sheets' full answer; neither did
+    # a token refresh that failed on the network (google-auth's
+    # TransportError, raised before the request is sent). For a GET or a
+    # PUT, sending it again is safe. (gspread sends through the plain
+    # `requests` library, not curl_cffi.)
+    if isinstance(exc, (_requests.exceptions.ConnectionError, _requests.exceptions.Timeout,
+                        _requests.exceptions.ChunkedEncodingError,
+                        google.auth.exceptions.TransportError)):
         return True
     return isinstance(exc, gspread.exceptions.APIError) and _status_code(exc) in _RETRYABLE_STATUS
 
@@ -123,15 +130,20 @@ class ReadOnlyViolation(RuntimeError):
 def authorize(creds, read_only=False):
     """gspread.authorize(), plus a request timeout and retry on quota and
     transient errors: a 429 or 5xx (JSON or HTML body), a dropped
-    connection, or a timeout.
+    connection, a timeout, a body cut off mid-read, or a failed token
+    refresh.
 
     5 attempts with ~5s/10s/20s/40s jittered backoff. The read quota is
     per *minute*, so the point of the long tail is to still be trying once
     the window has rolled over rather than to retry quickly.
 
-    The polling loop sleeps 300s between runs, so even a full 5-attempt
-    backoff finishes comfortably inside one poll interval -- a retried run
-    delays the next poll's start, it never overlaps it.
+    Worst case for ONE request: 5 attempts of up to 60s each (the request
+    timeout) plus about 75s of backoff -- about 6 minutes. A poll sends a
+    dozen or so retryable requests, so a poll in which Sheets keeps
+    failing can run far past the 300s between polls; the cycle stops a
+    poll after 20 minutes (POLL_TIMEOUT_SECONDS in
+    wnba_playbyplay_cycle.py). A retried run delays the next poll's start;
+    polls run one after the other, so it never overlaps it.
 
     Only GET and PUT are retried -- see _RETRYABLE_METHODS. Retrying an
     append can duplicate a row Google already committed before it returned
