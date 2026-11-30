@@ -78,8 +78,8 @@ This is the fragile part, and it's worth understanding before changing it.
 `live-playbyplay.yml` fires on `schedule` (`:00` and `:30`). Each firing runs
 the gate (`wnba_playbyplay_cycle.py gate`, which asks `wnba_playbyplay_gate.py`
 about each league), which looks at today's *real* game times and exits `0`
-(poll) if **either** league has a relevant game, or `1` (skip); the poll loop
-only runs on `0`. The loop polls every 5 minutes, re-checks the gate between
+(poll) if **either** league has a relevant game, or `78` (skip); the poll loop
+only runs on `0`. Any other exit means the gate crashed, and the run fails. The loop polls every 5 minutes, re-checks the gate between
 cycles, and stops as soon as both slates are over so it doesn't hold the
 `live-pbp` concurrency group needlessly.
 
@@ -125,23 +125,31 @@ stops and the tracker quietly goes back to depending on the cron alone.
 - **The gate fails open, the handoff fails closed.** An unnecessary poll is
   free; an unnecessary handoff chains another 4.4-hour job, so anything
   uncertain stops chaining and defers to the cron.
-- **The gate step is `continue-on-error: true`** — that's how "skip" is
-  signalled. So a *crash* in the gate also reads as "skip", and the run still
-  reports green. `should_poll()` wraps its whole body to avoid this; keep it
-  that way when editing.
+- **"Skip" is exit `78`, not `1`** (`SKIP_EXIT_CODE`), because Python exits
+  `1` on any uncaught error, a broken import included. The gate step turns
+  `0`/`78` into its `relevant` output and fails the run on anything else, so
+  a crashed gate shows red instead of passing for "skip" on a green run.
+  Between cycles, a crashed gate keeps the loop polling (fail open) and the
+  step ends red. Deciding still fails open: `should_poll()` wraps its whole
+  body so a bad scoreboard means "poll", not a crash; keep it that way when
+  editing.
 - **Sheets refuses a write past a tab's grid; it does not grow the tab.**
-  The rewrite would then clear `Play By Play` and fail to refill it. So the
-  tab is grown (by what it needs plus 5,000 rows) *before* it is cleared; if
-  growing fails the run stops with the tab untouched.
-- **A run that dies mid-write can leave `Play By Play` empty**, since the
-  script does `clear()` then rewrites the whole tab. A poll is stopped after
-  20 minutes (`POLL_TIMEOUT_SECONDS`), far past a slow one, so a hung
-  request cannot hold the other league. The NBA has about four
-  times the WNBA's games, so each rewrite logs one line to measure it:
+  So the tab is grown (by what it needs plus 5,000 rows) *before* the
+  rewrite; if growing fails the run stops with the tab untouched.
+- **The `Play By Play` rewrite is one write, with no `clear()`.** A single
+  update from `A1` carries the header, every row, and blank rows over any
+  old rows below the new end. Sheets applies it whole or not at all, so a
+  run that dies mid-write leaves the tab as it was or fully rewritten, never
+  empty. Kept rows are cut to the 11 header columns (a stray cell in column L
+  would otherwise make Sheets refuse the write), and rows blank in A:K are
+  dropped. Each Sheets request times out after 60s and is retried (GET/PUT
+  only), and a poll is stopped after 20 minutes (`POLL_TIMEOUT_SECONDS`), so
+  a hung request cannot hold the other league. The NBA has about four times
+  the WNBA's games, so each rewrite logs one line to measure it:
   `Play By Play rewrite [nba]: wrote N data row(s) (K kept, U for G updated
-  game(s)); read back N; tab empty or partial for X.XXs, Y.YYs in all.`
-  A rewrite that fails part-way logs `Play By Play rewrite [nba]: FAILED ...`
-  before the error.
+  game(s)); read back N; the write took X.XXs, Y.YYs in all.`
+  A rewrite that fails logs `Play By Play rewrite [nba]: FAILED ...` before
+  the error.
 - **The scoreboard is "today" in Eastern time.** After midnight ET a late
   game drops off both the gate and the poll. Openings are captured within
   minutes of the tip, so this only shortens the retries for a late West

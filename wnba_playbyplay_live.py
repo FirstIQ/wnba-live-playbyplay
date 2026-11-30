@@ -31,11 +31,18 @@ feed that contradicts itself is not written. A capture left incomplete is
 repaired the next morning by bball-bots' wnba_playbyplay_tab.py.
 
 Safe to re-run: upserts (replaces) rows for any event ID it touches, never
-appends duplicates. Skips games it has already fully captured (an
-existing row already proves both teams have a logged scoring play) to
-keep repeat runs cheap -- including already-final games, since a game
-being over doesn't mean a *previous* run captured both teams before this
-fix landed.
+appends duplicates. Skips a game without fetching it only when it is done:
+its saved rows show both teams scored, its Live First Basket row exists,
+and the scoreboard no longer shows it in period 1. A captured game is
+fetched again on every poll while it is in period 1 (ESPN enters some
+scores late -- free throws at 11:16 entered after a three at 10:51 -- and
+corrects others) and until its first-basket row is written. A re-fetch
+that reads the same as the saved rows writes nothing; one that differs
+replaces the game's rows; a first basket that changed is corrected in the
+game's one Live First Basket row. An already-final game is NOT skipped on
+that alone, since a game being over doesn't mean a *previous* run captured
+both teams. A feed whose running score does not start from 0-0 is
+rejected for that poll.
 
 Lives in its own public repo (separate from the actual picks/scoring
 pipeline) specifically so it can poll frequently without any GitHub
@@ -186,13 +193,16 @@ def get_player(athlete_id):
     try:
         data = _get(LEAGUE.athlete_url(athlete_id)).json()
         name = data.get("fullName") or data.get("displayName") or "UNKNOWN"
-        pos = data.get("position", {}).get("abbreviation", "")
+        # "position": null is a real ESPN answer (an athlete with no listed
+        # position), not a failed lookup.
+        pos = (data.get("position") or {}).get("abbreviation", "")
         result = {"name": name, "position": pos[0] if pos else ""}
     except Exception:
         # Don't cache a transient lookup failure as a resolved "UNKNOWN"
-        # athlete -- that would permanently poison this event's first-basket
-        # record for the rest of the run. Return None so the caller retries
-        # the whole event on the next poll instead.
+        # athlete -- that would poison this event's first-basket record for
+        # the rest of the run. Return None: find_first_basket then returns
+        # None, no first-basket row is written, and main() keeps fetching
+        # the game on every poll until the row is written.
         return None
     _athlete_cache[cache_key] = result
     return result
@@ -257,13 +267,63 @@ def reaches_past_period_1(plays):
 
 def event_already_captured(rows_for_event):
     """True if the already-captured rows for this event show both teams
-    have logged their own first scoring play -- meaning there's nothing
-    more to gain by re-fetching, since fetch_game_data() stops right after
-    that point. Deliberately does NOT special-case a "post"/final game:
-    a game being over doesn't mean a previous run under the old fixed-
-    window logic actually captured both teams."""
+    have logged their own first scoring play (fetch_game_data() stops right
+    after that point). Deliberately does NOT special-case a "post"/final
+    game: a game being over doesn't mean a previous run under the old
+    fixed-window logic actually captured both teams.
+
+    Captured is not the same as done: main() still re-fetches a captured
+    game while the scoreboard shows it in period 1 (ESPN enters some scores
+    late and corrects others) and until its Live First Basket row exists."""
     scoring_teams = {row[6] for row in rows_for_event if len(row) > 10 and row[10] == "Y"}
     return len(scoring_teams) >= 2
+
+
+def in_period_one(event):
+    """The scoreboard shows the game live in period 1: the only time a
+    captured opening can still change (a late entry, a correction)."""
+    status = event.get("status", {})
+    return status.get("type", {}).get("state") == "in" and status.get("period") == 1
+
+
+def as_cell_text(value):
+    """A value as the sheet hands it back: text, None as blank."""
+    return "" if value is None else str(value)
+
+
+def same_first_basket(saved_cells, fetched_cells):
+    """True if a saved Live First Basket row's Player..Clock (columns D-J)
+    reads the same as a fetched first basket's. Compared as text, ignoring
+    surrounding whitespace -- except Clock, which is also equal when both
+    read as the same number of seconds. The row is appended USER_ENTERED,
+    so Sheets may store "11:16" as a time and hand back "11:16:00" (not
+    checked against the live sheet); without this, every period-1 poll
+    would "correct" an unchanged row."""
+    def cells(row):
+        row = [as_cell_text(c).strip() for c in list(row)[:7]]
+        return row + [""] * (7 - len(row))
+
+    def clock_seconds(text):
+        parts = text.split(":")
+        if len(parts) == 3 and parts[2] == "00":
+            text = ":".join(parts[:2])
+        return parse_clock_to_seconds(text)
+
+    saved, fetched = cells(saved_cells), cells(fetched_cells)
+    if saved[:6] != fetched[:6]:
+        return False
+    if saved[6] == fetched[6]:
+        return True
+    seconds = clock_seconds(saved[6])
+    return seconds is not None and seconds == clock_seconds(fetched[6])
+
+
+def same_cells(a, b, width):
+    """True if two rows read the same in their first `width` cells."""
+    def cells(row):
+        row = [as_cell_text(c) for c in list(row)[:width]]
+        return row + [""] * (width - len(row))
+    return cells(a) == cells(b)
 
 
 def current_period_and_clock(event):
@@ -350,15 +410,22 @@ def find_first_basket(plays, team_id_to_name):
     """The game's first score in period 1, in game order, by the app's
     rule (see counts_as_score). Period 1 only: on 401857190 a broken live
     feed showed every period 1 shot missed, and this recorded a period 3
-    layup as the first basket -- a row that is written once and never
-    revisited."""
+    layup as the first basket -- a row that, once the game left period 1,
+    was never revisited.
+
+    Only the FIRST counted score is ever the answer. If it has no scorer
+    yet (no participant, or one with no athlete id) or the scorer's lookup
+    fails, this returns None and the next poll tries again -- it never
+    moves on to the next scorer, who did not score first."""
     for play in in_game_order(plays):
         if not counts_as_score(play, team_id_to_name):
             continue
-        participants = play.get("participants", [])
-        athlete_id = participants[0]["athlete"]["id"] if participants else None
+        participants = play.get("participants") or []
+        first = participants[0] if participants else {}
+        athlete = first.get("athlete") if isinstance(first, dict) else None
+        athlete_id = athlete.get("id") if isinstance(athlete, dict) else None
         if not athlete_id:
-            continue
+            return None  # the first score has no scorer yet -- retry next poll
         player = get_player(athlete_id)
         if player is None:
             return None  # unresolved lookup -- retry this event on the next poll
@@ -436,7 +503,39 @@ def fetch_game_data(event_id):
     # period without a score; a broken feed does -- so it is re-fetched.
     if not fully_captured and teams_scored and reaches_past_period_1(plays):
         fully_captured = True
+
+    check_starts_from_nil_nil(plays, team_id_to_name, side_ids)
     return rows, fully_captured, first_basket
+
+
+def check_starts_from_nil_nil(plays, team_id_to_name, side_ids):
+    """Raises UntrustedFeed unless the running score, in game order, starts
+    from 0-0. Before the first counted score no play may show either side
+    above 0; at it, the other side must still be at 0 and the scorer's side
+    no higher than the play is worth. A blank or unreadable score counts as
+    0, so a made shot that shows 0-0 (ESPN sometimes fills the running
+    score in later) is accepted."""
+    def score(play, side):
+        return _int_or_none(play.get(f"{side}Score")) or 0
+
+    side_of = {team_id: side for side, team_id in side_ids.items()}
+    for play in in_game_order(plays):
+        if not counts_as_score(play, team_id_to_name):
+            for side in ("away", "home"):
+                if score(play, side) > 0:
+                    raise UntrustedFeed(f"running score shows the {side} team with {score(play, side)} "
+                                        f"point(s) before the game's first score")
+            continue
+        scorer = side_of.get(play.get("team", {}).get("id"))
+        other = "home" if scorer == "away" else "away"
+        value = _int_or_none(play.get("scoreValue")) or 0
+        if score(play, other) > 0:
+            raise UntrustedFeed(f"at the game's first score the {other} team already shows "
+                                f"{score(play, other)} point(s)")
+        if score(play, scorer) > value:
+            raise UntrustedFeed(f"the game's first score is worth {value} but shows the {scorer} team "
+                                f"with {score(play, scorer)}")
+        return
 
 
 def get_or_create_tab(spreadsheet, sheet_name, header, dry_run=False):
@@ -543,7 +642,13 @@ def main():
     existing_rows = data_rows(pbp_ws)
 
     fb_ws = get_or_create_tab(spreadsheet, FB_SHEET_NAME, FB_HEADER, dry_run)
-    fb_known_event_ids = {r[0] for r in data_rows(fb_ws) if r}
+    # Event ID -> the saved Live First Basket row (the first one, if a
+    # game ever had two), so a re-fetch can tell whether it changed.
+    fb_saved = {}
+    for r in data_rows(fb_ws):
+        if r and r[0] and r[0] not in fb_saved:
+            fb_saved[r[0]] = r
+    fb_known_event_ids = set(fb_saved)
 
     dispatch_token = os.environ.get("MAIN_PIPELINE_DISPATCH_TOKEN")
     # A dry run reports the dispatches a real run would send IF it has the
@@ -558,6 +663,7 @@ def main():
 
     updates = {}  # event_id -> new_rows, only for events actually re-fetched
     fb_new_rows = []  # newly-identified first baskets this run
+    fb_corrections = {}  # event_id -> first basket that replaces a saved row's
     grade_ready = []  # events whose opening just became fully decided
     today_str = datetime.now(LOCAL_TZ).strftime("%Y-%m-%d")
     now_str = datetime.now(LOCAL_TZ).strftime("%Y-%m-%d %H:%M:%S")
@@ -616,48 +722,70 @@ def main():
 
     for event, event_id, matchup, state in games:
         rows_for_event = [r for r in existing_rows if r and r[0] == event_id]
-        if rows_for_event and event_already_captured(rows_for_event):
-            # Nothing left to fetch for this game -- but if its grading
-            # dispatch never went out (it failed, or this game was
-            # captured before live grading existed), fire it now. The
-            # plays are already on the sheet, so the grader has what it
-            # needs immediately.
+        captured = bool(rows_for_event) and event_already_captured(rows_for_event)
+        # Done: both teams' first scores are on the sheet, the first-basket
+        # row is written, and the game is past period 1, so nothing ESPN
+        # enters or corrects later can change either tab. Anything less is
+        # fetched again: in period 1 a late entry or a correction can still
+        # move the opening, and a missing first-basket row (a failed athlete
+        # lookup, a first score with no scorer yet) is retried every poll.
+        if captured and event_id in fb_known_event_ids and not in_period_one(event):
+            # If its grading dispatch never went out (it failed, or this
+            # game was captured before live grading existed), fire it now.
+            # The plays are already on the sheet.
             if can_dispatch and event_id not in grading_dispatched_event_ids:
                 grade_ready.append((event_id, matchup))
             continue
 
         print(f"  Fetching {matchup} (event {event_id}, status: {state})...")
+        keeping = " -- keeping what the sheet has" if rows_for_event else ""
         try:
             plays, fully_captured, first_basket = fetch_game_data(event_id)
         except UntrustedFeed as e:
-            print(f"    Feed rejected, will retry next poll: {e}")
+            print(f"    Feed rejected, will retry next poll{keeping}: {e}")
             continue
         except Exception as e:
-            print(f"    Could not fetch: {e}")
+            print(f"    Could not fetch{keeping}: {e}")
             continue
 
-        if first_basket and event_id not in fb_known_event_ids:
-            fb_new_rows.append([event_id, today_str, matchup, first_basket["name"], first_basket["athlete_id"],
-                                 first_basket["team"], first_basket["position"], first_basket["method"],
-                                 first_basket["period"], first_basket["clock"], now_str])
-            fb_known_event_ids.add(event_id)
-            print(f"    First basket: {first_basket['name']} ({first_basket['team']}) -- {first_basket['method']}")
+        if first_basket:
+            fb_cells = [first_basket["name"], first_basket["athlete_id"], first_basket["team"],
+                        first_basket["position"], first_basket["method"], first_basket["period"],
+                        first_basket["clock"]]
+            if event_id not in fb_known_event_ids:
+                fb_new_rows.append([event_id, today_str, matchup, *fb_cells, now_str])
+                fb_known_event_ids.add(event_id)
+                print(f"    First basket: {first_basket['name']} ({first_basket['team']}) -- {first_basket['method']}")
+            elif event_id in fb_saved and not same_first_basket(fb_saved[event_id][3:10], fb_cells):
+                fb_corrections[event_id] = fb_cells
+                old_name = fb_saved[event_id][3] if len(fb_saved[event_id]) > 3 else ""
+                print(f"    First basket corrected: {old_name} -> {first_basket['name']} "
+                      f"({first_basket['team']}, {first_basket['clock']})")
+        elif fully_captured and event_id not in fb_known_event_ids:
+            print("    First basket not resolved yet -- will retry next poll.")
 
         if not plays and not fully_captured:
-            print("    Nothing capturable yet -- will retry next run.")
+            # Never replaces saved rows: an empty answer is not a correction.
+            print(f"    Nothing capturable yet -- will retry next run{keeping}.")
             continue
 
         new_rows = [[event_id, today_str, matchup, *p] for p in plays]
-        updates[event_id] = new_rows
         status_note = "both teams scored, fully captured" if fully_captured else "still waiting on one team, will refine next run"
-        print(f"    Captured {len(new_rows)} play(s) -- {status_note}.")
+        width = len(PBP_HEADER)
+        if len(new_rows) == len(rows_for_event) and all(
+                same_cells(new, old, width) for new, old in zip(new_rows, rows_for_event)):
+            print(f"    Unchanged: {len(new_rows)} play(s) as saved -- {status_note}.")
+        else:
+            updates[event_id] = new_rows
+            print(f"    Captured {len(new_rows)} play(s) -- {status_note}.")
 
-        # Both teams have scored, so FB and both FTs are settled for this
-        # game. Queue a grading dispatch -- but don't fire it here: the
-        # plays it needs are only written to the sheet at the end of this
-        # run, and dispatching first would race the grader against data
-        # that isn't there yet.
-        if fully_captured and can_dispatch and event_id not in grading_dispatched_event_ids:
+        # Both teams have scored and the first basket is on the sheet (or
+        # written this poll), so FB and both FTs are settled for this game.
+        # Queue a grading dispatch -- but don't fire it here: the rows it
+        # needs are only written at the end of this run, and dispatching
+        # first would race the grader against data that isn't there yet.
+        if (fully_captured and event_id in fb_known_event_ids
+                and can_dispatch and event_id not in grading_dispatched_event_ids):
             grade_ready.append((event_id, matchup))
 
     if fb_new_rows and dry_run:
@@ -668,17 +796,39 @@ def main():
         print(f"Writing Live First Basket: {len(fb_new_rows)} new game(s).")
         fb_ws.append_rows(typed_as_text(fb_new_rows), value_input_option="USER_ENTERED")
 
+    # A first basket that changed (a score ESPN entered late, a correction)
+    # replaces Player..Clock in the game's ONE row, in place. Event ID,
+    # Date, Matchup and Captured At stay as first written: the row is the
+    # same game's record, never a second row for it.
+    if fb_corrections and dry_run:
+        print(f"DRY RUN: would correct {len(fb_corrections)} row(s) in '{FB_SHEET_NAME}':")
+        for event_id, cells in fb_corrections.items():
+            print(f"    {event_id}: {cells}")
+    elif fb_corrections:
+        current_fb = data_rows(fb_ws)
+        for event_id, cells in fb_corrections.items():
+            index = next((n for n, r in enumerate(current_fb) if r and r[0] == event_id), None)
+            if index is None:
+                print(f"    First-basket row for {event_id} is no longer on '{FB_SHEET_NAME}' -- "
+                      f"not correcting it.")
+                continue
+            saved = list(current_fb[index]) + [""] * len(FB_HEADER)
+            row = [*saved[:3], *cells, saved[10]]
+            sheet_row = index + 2  # the header is row 1
+            print(f"Correcting Live First Basket row {sheet_row} ({event_id}).")
+            fb_ws.update(range_name=f"A{sheet_row}:K{sheet_row}", values=typed_as_text([row]),
+                         value_input_option="USER_ENTERED")
+
     if updates:
         # RE-READ before writing back, and rebuild from the fresh copy.
         #
-        # This is a clear()+full-rewrite, so it replaces the entire tab with
-        # whatever this run believes it should contain. `existing_rows` was
-        # read at the top of main(), before a scoreboard fetch and one ESPN
-        # summary fetch per live game -- easily tens of seconds. Anything
-        # appended to Play By Play inside that window is absent from the
-        # snapshot and would be silently erased by the write-back. The
-        # victim gets no error; only the destroying run would know, and it
-        # doesn't look.
+        # The rewrite replaces the entire tab with whatever this run believes
+        # it should contain. `existing_rows` was read at the top of main(),
+        # before a scoreboard fetch and one ESPN summary fetch per live game
+        # -- easily tens of seconds. Anything appended to Play By Play inside
+        # that window is absent from the snapshot and would be silently
+        # erased by the write-back. The victim gets no error; only the
+        # destroying run would know, and it doesn't look.
         #
         # The other writer is a different REPOSITORY: the main pipeline's
         # wnba_playbyplay_tab.py appends historical games as step 7 of its
@@ -698,21 +848,34 @@ def main():
                   f"started -- most likely the main pipeline's own play-by-play step. "
                   f"Merging them in rather than overwriting them.")
 
-        kept_rows = [r for r in current_rows if r and r[0] not in updates]
+        # Kept rows are cut to the header's 11 columns: gspread pads every
+        # row to the widest row in the tab, so one stray cell in column L
+        # would make every row 12 wide, and Sheets refuses (400) a 12-wide
+        # row sent to an A:K range. Rows with nothing in A:K are dropped.
+        width = len(PBP_HEADER)
+        kept_rows = [list(r[:width]) for r in current_rows
+                     if any(cell != "" for cell in r[:width]) and r[0] not in updates]
         all_rows = kept_rows + [row for rows in updates.values() for row in rows]
         counts = (f"{len(all_rows)} data row(s) ({len(kept_rows)} kept, "
                   f"{len(all_rows) - len(kept_rows)} for {len(updates)} updated game(s))")
 
-        # The rewrite names rows 2..n+1. Sheets REFUSES a write past the
-        # tab's grid; it does not grow the tab. Without this, the first
-        # rewrite to outgrow the grid would clear the tab, fail to refill
-        # it, and leave the next poll to take an empty tab as the truth.
-        # So the tab is grown BEFORE it is cleared; if growing fails, the
-        # run stops with the tab untouched. bball-bots' own step grows the
-        # tab the same way, but only when ITS morning append overflows --
-        # and once this watcher captures every game live, that step has
-        # little left to append.
-        rows_needed = len(all_rows) + 1
+        # ONE write, from A1: the header, every row, then blank rows over
+        # whatever the old tab held below the new end (a re-fetched game can
+        # come back shorter, and blank rows read back as nothing). There is
+        # no clear(): Sheets applies a values.update whole or not at all, so
+        # a failed write leaves the tab as it was, and the next poll still
+        # reads every earlier day's rows.
+        old_end = 1 + len(current_rows)
+        blank_rows = [[""] * width for _ in range(max(0, old_end - (1 + len(all_rows))))]
+        last_row = 1 + len(all_rows) + len(blank_rows)
+
+        # Sheets REFUSES a write past the tab's grid; it does not grow the
+        # tab. So the tab is grown BEFORE the write, to cover the last row
+        # written; if growing fails, the run stops with the tab untouched.
+        # bball-bots' own step grows the tab the same way, but only when ITS
+        # morning append overflows -- and once this watcher captures every
+        # game live, that step has little left to append.
+        rows_needed = last_row
         grid_rows = pbp_ws.row_count if pbp_ws is not None else 0
         grow_to = rows_needed + PBP_GRID_HEADROOM_ROWS if rows_needed > grid_rows else None
 
@@ -732,34 +895,29 @@ def main():
             print(f"Writing Play By Play: {len(kept_rows)} untouched row(s) kept, {len(updates)} game(s) updated.")
             started = time.monotonic()
             try:
-                pbp_ws.clear()
-                pbp_ws.update(range_name="A1", values=[PBP_HEADER], value_input_option="USER_ENTERED")
-                if all_rows:
-                    pbp_ws.update(range_name=f"A2:K{len(all_rows) + 1}", values=all_rows, value_input_option="RAW")
+                pbp_ws.update(range_name=f"A1:K{last_row}", values=[PBP_HEADER] + all_rows + blank_rows,
+                              value_input_option="RAW")
             except Exception:
-                # The case the timing line below exists to measure, so it
-                # is said here too before the error ends the run.
+                # Said here too, before the error ends the run.
                 print(f"Play By Play rewrite [{league.key}]: FAILED {time.monotonic() - started:.2f}s in, "
-                      f"while writing {counts}. The tab may be empty or partial until a poll rewrites it.")
+                      f"while writing {counts}. Nothing is cleared first, so the tab is as it was "
+                      f"before this write (or, if Sheets applied it, fully rewritten).")
                 raise
-            refilled = time.monotonic()
+            written_in = time.monotonic() - started
 
-            # Assert the rewrite did what it claimed. A clear() that succeeded
-            # followed by an update() that partially failed leaves the tab
-            # truncated, and every consumer downstream reads that as "these
-            # games have no plays" rather than as an error.
+            # Assert the rewrite did what it claimed: every consumer
+            # downstream reads a short tab as "these games have no plays"
+            # rather than as an error.
             written = len(pbp_ws.get_all_values()) - 1
 
-            # One line per league per rewrite, to measure it: the tab is
-            # empty or partial from clear() until the rows land, the app
-            # reads it, and the NBA brings about 4x the WNBA's games.
+            # One line per league per rewrite, to measure it: the NBA brings
+            # about 4x the WNBA's games.
             print(f"Play By Play rewrite [{league.key}]: wrote {counts}; read back {written}; "
-                  f"tab empty or partial for {refilled - started:.2f}s, "
-                  f"{time.monotonic() - started:.2f}s in all.")
+                  f"the write took {written_in:.2f}s, {time.monotonic() - started:.2f}s in all.")
             if written != len(all_rows):
                 print(f"  WARNING: expected {len(all_rows)} data row(s) in '{PBP_SHEET_NAME}' "
-                      f"after the rewrite, found {written}. The tab may be truncated -- "
-                      f"the next poll will rebuild it, but check before trusting live grading.")
+                      f"after the rewrite, found {written}. Another writer may have changed the tab "
+                      f"during this write -- check it before trusting live grading.")
     else:
         print("No new plays to write.")
 

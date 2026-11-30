@@ -97,14 +97,14 @@ class TestTheTabsGrid:
         world.run(monkeypatch)
         assert not any(op.startswith("resize") for op in world.spreadsheet.tabs["Play By Play"].ops)
 
-    def test_a_rewrite_past_the_grid_grows_the_tab_before_it_clears(self, monkeypatch):
+    def test_a_rewrite_past_the_grid_grows_the_tab_before_it_writes(self, monkeypatch):
         world = wnba_world()
         tab = world.spreadsheet.tabs["Play By Play"]
         tab.row_count = 11  # one row short
 
         world.run(monkeypatch)
 
-        assert tab.writes == ["resize:5012", "clear", "update:A1", "update:A2:K12"]
+        assert tab.writes == ["resize:5012", "update:A1:K12"]
         assert len(tab.values) == 12
 
     def test_the_fake_sheet_really_does_refuse_a_write_past_its_grid(self):
@@ -140,16 +140,16 @@ class TestTheTabsGrid:
 
 
 def test_a_rewrite_that_fails_part_way_says_so_and_for_how_long(monkeypatch, capsys):
-    """The case the timing line exists for: the tab was cleared and the rows
-    did not land."""
+    """The rewrite's one write failed: the run says so, and says the tab
+    was not cleared first."""
     world = wnba_world()
-    world.spreadsheet.tabs["Play By Play"].fail_on = "update:A2"
+    world.spreadsheet.tabs["Play By Play"].fail_on = "update"
 
     with pytest.raises(RuntimeError):
         world.run(monkeypatch)
 
     line = next(ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("Play By Play rewrite [wnba]"))
-    assert "FAILED" in line and "empty or partial" in line
+    assert "FAILED" in line and "Nothing is cleared first" in line
 
 
 class TestOnlyTheLaterLeagueIsRefusedASharedSheet:

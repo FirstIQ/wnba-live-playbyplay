@@ -227,7 +227,7 @@ def test_a_crash_never_prints_a_sheet_id(monkeypatch, nba, capsys):
 
 
 def test_the_rewrite_logs_its_row_counts_and_how_long_it_took(monkeypatch, nba, capsys):
-    """Each poll clears and rewrites the whole tab, and the NBA has about
+    """Each poll rewrites the whole tab in one write, and the NBA has about
     four times the WNBA's games. The first NBA night is measured here."""
     nba_world().run(monkeypatch)
     out = capsys.readouterr().out
@@ -236,4 +236,4 @@ def test_the_rewrite_logs_its_row_counts_and_how_long_it_took(monkeypatch, nba, 
     assert "2 kept" in line and "3 for 1 updated game(s)" in line
     assert "read back 5" in line
     import re
-    assert re.search(r"empty or partial for \d+\.\d\ds", line) and re.search(r"\d+\.\d\ds in all", line)
+    assert re.search(r"the write took \d+\.\d\ds", line) and re.search(r"\d+\.\d\ds in all", line)

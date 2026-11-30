@@ -319,3 +319,69 @@ def test_grading_goes_out_once_across_period_one_rechecks(monkeypatch, dispatch_
     assert fetched_each_poll == [True, True, True]
     assert grading_dispatches(world) == 1
     assert len(rows_for(world, "Live First Basket")) == 1
+
+
+# Branches of the fix -----------------------------------------------------
+
+
+def test_a_dry_run_says_it_would_correct_the_first_basket_and_writes_nothing(monkeypatch, capsys):
+    world = world_for(as_first_entered()).run(monkeypatch)
+    as_sheet_text(world)
+    before = world.writes()
+    first = rows_for(world, "Live First Basket")
+
+    monkeypatch.setenv("FIRSTIQ_DRY_RUN", "1")
+    world.summaries = {EID: as_corrected()}
+    capsys.readouterr()
+    world.run(monkeypatch)
+
+    out = capsys.readouterr().out
+    assert "DRY RUN: would correct 1 row(s) in 'Live First Basket'" in out
+    assert "Atl Free Thrower" in out
+    assert world.writes() == before
+    assert rows_for(world, "Live First Basket") == first
+
+
+@pytest.mark.parametrize("second_answer", [
+    pytest.param(None, id="fetch-fails"),
+    pytest.param(summary(CON, ATL, []), id="no-plays"),
+    pytest.param(summary(CON, ATL, [jump_ball(), con_three(away=3, home=2), atl_basket(away=3, home=4)]),
+                 id="feed-rejected"),
+])
+def test_a_failed_or_empty_recheck_keeps_the_saved_rows(monkeypatch, second_answer):
+    world = world_for(as_first_entered()).run(monkeypatch)
+    as_sheet_text(world)
+    before = world.writes()
+    saved = {tab: rows_for(world, tab) for tab in ("Play By Play", "Live First Basket")}
+
+    world.summaries = {} if second_answer is None else {EID: second_answer}
+    world.fetched.clear()
+    world.run(monkeypatch)
+
+    assert summary_url() in world.fetched
+    assert world.writes() == before
+    assert {tab: rows_for(world, tab) for tab in saved} == saved
+
+
+def test_a_first_score_whose_participant_has_no_athlete_id_is_retried(monkeypatch):
+    three = con_three()
+    three["participants"] = [{"athlete": {}}]
+    world = world_for(summary(CON, ATL, [jump_ball(), three, atl_basket()])).run(monkeypatch)
+    assert rows_for(world, "Live First Basket") == []
+
+
+def test_a_clock_sheets_hands_back_as_a_time_is_not_a_correction(monkeypatch):
+    """The row is appended USER_ENTERED, so Sheets may keep "10:51" as a
+    time and read it back as "10:51:00". That is the same clock."""
+    world = world_for(as_first_entered()).run(monkeypatch)
+    as_sheet_text(world)
+    fb_ws = world.spreadsheet.tabs["Live First Basket"]
+    assert fb_ws.values[1][9] == "10:51"
+    fb_ws.values[1][9] = "10:51:00"
+    before = list(fb_ws.writes)
+    world.fetched.clear()
+
+    world.run(monkeypatch)
+
+    assert summary_url() in world.fetched
+    assert fb_ws.writes == before
