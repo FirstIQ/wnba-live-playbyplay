@@ -75,15 +75,29 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      # Passes if EITHER league has a relevant game. Exit 1 is "skip", which
-      # is why this step is allowed to fail.
+      # Passes if EITHER league has a relevant game. The gate exits 0 for
+      # "poll" and 78 for "skip" (SKIP_EXIT_CODE in wnba_playbyplay_cycle.py),
+      # which this step turns into the `relevant` output the later steps
+      # read. Any other exit means the gate itself crashed (a broken import
+      # exits 1, for example): that fails this step and the run goes red,
+      # rather than passing for "skip" on a green run with the watcher off.
+      # A crash also skips every later step, the dry run's included.
       - name: Check whether a game is relevant right now
         id: gate
-        run: python wnba_playbyplay_cycle.py gate
-        continue-on-error: true
+        run: |
+          code=0
+          python wnba_playbyplay_cycle.py gate || code=$?
+          if [ "$code" -eq 0 ]; then
+            echo "relevant=true" >> "$GITHUB_OUTPUT"
+          elif [ "$code" -eq 78 ]; then
+            echo "relevant=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::The gate crashed (exit $code) -- the watcher did not run. See the error above."
+            exit 1
+          fi
 
       - name: Write Google service account credentials
-        if: ${{ steps.gate.outcome == 'success' || inputs.dry_run }}
+        if: ${{ steps.gate.outputs.relevant == 'true' || inputs.dry_run }}
         run: printf '%s' "$GOOGLE_CREDENTIALS_JSON" > "$RUNNER_TEMP/gcreds.json"
         env:
           GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
@@ -114,7 +128,7 @@ jobs:
       # the other or end the loop: the failure is annotated, the next cycle
       # retries it, and the step still ends red so it is not missed.
       - name: Capture live opening play by play (polls every 5 min, up to ~4.4h)
-        if: ${{ steps.gate.outcome == 'success' && !inputs.dry_run }}
+        if: ${{ steps.gate.outputs.relevant == 'true' && !inputs.dry_run }}
         env:
           GOOGLE_CREDENTIALS_PATH: ${{ runner.temp }}/gcreds.json
           MAIN_PIPELINE_DISPATCH_TOKEN: ${{ secrets.MAIN_PIPELINE_DISPATCH_TOKEN }}
@@ -135,9 +149,16 @@ jobs:
             # the `live-pbp` concurrency group for the full ceiling even once
             # every game has finished, which blocks the next ~4 hourly
             # firings and defeats the point of checking in hourly at all.
-            if ! python wnba_playbyplay_cycle.py gate; then
+            # 78 is "skip"; any other non-zero exit is a crashed gate, which
+            # fails open: keep polling, but end the step red.
+            code=0
+            python wnba_playbyplay_cycle.py gate || code=$?
+            if [ "$code" -eq 78 ]; then
               echo "Nothing relevant left today -- exiting early to free the concurrency group."
               break
+            elif [ "$code" -ne 0 ]; then
+              echo "::error::The gate crashed (exit $code) between cycles -- polling on regardless."
+              FAILED=1
             fi
           done
           if [ "$FAILED" -ne 0 ]; then
@@ -155,7 +176,7 @@ jobs:
       # !cancelled(): the loop step ends red when a poll failed along the
       # way, and that must not cost the rest of the slate its successor.
       - name: Hand off to a fresh run if games are still live
-        if: ${{ !cancelled() && steps.gate.outcome == 'success' && !inputs.dry_run }}
+        if: ${{ !cancelled() && steps.gate.outputs.relevant == 'true' && !inputs.dry_run }}
         env:
           SELF_DISPATCH_TOKEN: ${{ secrets.SELF_DISPATCH_TOKEN }}
           MAIN_PIPELINE_DISPATCH_TOKEN: ${{ secrets.MAIN_PIPELINE_DISPATCH_TOKEN }}

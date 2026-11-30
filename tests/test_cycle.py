@@ -89,7 +89,7 @@ class TestGate:
         relevant(monkeypatch, wnba=wnba, nba=nba)
         assert cycle.any_league_relevant() is passes
 
-    @pytest.mark.parametrize("nba, code", [(True, 0), (False, 1)])
+    @pytest.mark.parametrize("nba, code", [(True, 0), (False, cycle.SKIP_EXIT_CODE)])
     def test_exit_code_is_what_the_workflow_branches_on(self, monkeypatch, nba, code):
         relevant(monkeypatch, wnba=False, nba=nba)
         with pytest.raises(SystemExit) as stop:
@@ -97,8 +97,8 @@ class TestGate:
         assert stop.value.code == code
 
     def test_a_crash_while_deciding_polls_rather_than_skips(self, monkeypatch):
-        """The workflow reads any non-zero exit as 'skip', on a run that
-        still reports green."""
+        """A wrong 'skip' silently misses a live game; an unnecessary poll
+        costs nothing."""
         monkeypatch.setattr(gate, "should_poll", mock.Mock(side_effect=RuntimeError("shape changed")))
         with pytest.raises(SystemExit) as stop:
             cycle.main(["gate"])
@@ -220,9 +220,9 @@ class TestWorkflow:
 
     def test_a_dry_run_never_reaches_the_writing_loop_or_the_handoff(self):
         assert self.steps[self.DRY]["if"] == "${{ inputs.dry_run }}"
-        assert self.steps[self.LOOP]["if"] == "${{ steps.gate.outcome == 'success' && !inputs.dry_run }}"
+        assert self.steps[self.LOOP]["if"] == "${{ steps.gate.outputs.relevant == 'true' && !inputs.dry_run }}"
         assert self.steps[self.HANDOFF]["if"] == \
-            "${{ !cancelled() && steps.gate.outcome == 'success' && !inputs.dry_run }}"
+            "${{ !cancelled() && steps.gate.outputs.relevant == 'true' && !inputs.dry_run }}"
 
     def test_the_dry_run_is_off_unless_asked_for(self):
         dry_run = self.workflow[True]["workflow_dispatch"]["inputs"]["dry_run"]  # YAML reads `on:` as True
@@ -246,8 +246,9 @@ class TestWorkflow:
     def test_the_loop_polls_through_the_cycle_not_one_league_directly(self):
         loop = self.steps[self.LOOP]["run"]
         assert "python wnba_playbyplay_cycle.py poll || FAILED=1" in loop
-        assert "if ! python wnba_playbyplay_cycle.py gate; then" in loop
-        assert self.steps["Check whether a game is relevant right now"]["run"] == "python wnba_playbyplay_cycle.py gate"
+        assert "python wnba_playbyplay_cycle.py gate || code=$?" in loop
+        assert "python wnba_playbyplay_cycle.py gate || code=$?" in \
+            self.steps["Check whether a game is relevant right now"]["run"]
         assert "wnba_playbyplay_live.py" not in "".join(step.get("run", "") for step in self.job["steps"])
 
     def test_a_failed_poll_ends_the_run_red_after_the_loop_not_during_it(self):

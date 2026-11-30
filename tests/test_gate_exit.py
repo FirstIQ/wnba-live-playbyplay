@@ -51,6 +51,9 @@ class TestSkipCode:
         assert cycle.SKIP_EXIT_CODE not in (0, 1, 2)
         assert isinstance(cycle.SKIP_EXIT_CODE, int) and 0 < cycle.SKIP_EXIT_CODE < 256
 
+    def test_the_single_league_gate_uses_the_same_skip_code(self):
+        assert getattr(gate, "SKIP_EXIT_CODE", None) == getattr(cycle, "SKIP_EXIT_CODE", "<missing>")
+
     def test_nothing_relevant_exits_with_the_skip_code(self, monkeypatch):
         monkeypatch.setattr(gate, "should_poll", lambda league=None: False)
         with pytest.raises(SystemExit) as stop:
