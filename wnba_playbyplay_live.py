@@ -584,18 +584,19 @@ def check_starts_from_nil_nil(plays, team_id_to_name, side_ids):
     raise UntrustedFeed(in_clock_order)
 
 
-def get_or_create_tab(spreadsheet, sheet_name, header, dry_run=False, may_create=True):
+def get_or_create_tab(spreadsheet, sheet_name, header, dry_run=False, may_create=None):
     """The tab, created with its header if it is missing. A dry run creates
     nothing: it says so and returns None, which reads as an empty tab. So
-    does a run told it may not create the tab now (`may_create` False:
-    outside the clock window, for Play By Play)."""
+    does a run whose `may_create()` answers False when the tab is found
+    missing (Play By Play: outside the clock window). It is asked only
+    then, so a tab that exists never triggers the window's warning."""
     try:
         return spreadsheet.worksheet(sheet_name)
     except gspread.WorksheetNotFound:
         if dry_run:
             print(f"DRY RUN: would create the '{sheet_name}' tab, which doesn't exist yet.")
             return None
-        if not may_create:
+        if may_create is not None and not may_create():
             print(f"'{sheet_name}' tab doesn't exist yet -- NOT creating it now (outside this "
                   f"watcher's window for it); the next poll inside the window will.")
             return None
@@ -745,7 +746,7 @@ def main():
 
     pbp_ws = get_or_create_tab(
         spreadsheet, PBP_SHEET_NAME, PBP_HEADER, dry_run,
-        may_create=dry_run or pbp_window_check(league, PBP_GROW_AND_REWRITE_BUDGET_SECONDS, "creating"))
+        may_create=lambda: pbp_window_check(league, PBP_GROW_AND_REWRITE_BUDGET_SECONDS, "creating"))
     existing_rows = data_rows(pbp_ws)
 
     fb_ws = get_or_create_tab(spreadsheet, FB_SHEET_NAME, FB_HEADER, dry_run)

@@ -126,6 +126,7 @@ def test_outside_its_window_the_watcher_changes_nothing_in_the_tab(monkeypatch, 
     assert pbp(world).writes == []
     assert world.tab("Play By Play") == before
     out = capsys.readouterr().out
+    assert out.count("::warning::") == 1, out  # one loud line, not one per check
     assert "::warning::WNBA: NOT rewriting 'Play By Play'" in out
     assert "outside this watcher's window" in out
 
