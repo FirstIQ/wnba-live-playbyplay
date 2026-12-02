@@ -27,8 +27,11 @@ module docstring. If a team is added or renamed there, change it here too.
 import os
 import re
 from dataclasses import dataclass, field
+from datetime import time
 from types import MappingProxyType
 from typing import Mapping
+
+from write_window import Window
 
 ENV_VAR = "FIRSTIQ_LEAGUE"
 DEFAULT_LEAGUE = "wnba"
@@ -58,6 +61,13 @@ class League:
     # scoreboard clock, which counts DOWN from the quarter length -- so
     # the numbers depend on how long a quarter is.
     post_tip_window: tuple
+    # When each writer may change this league's 'Play By Play' tab (UTC).
+    # See write_window.py. The watcher checks its own window before every
+    # write to the tab. The morning job's window is bball-bots' number,
+    # duplicated here only so tests/test_write_window.py can prove the two
+    # never overlap: change it when bball-bots changes it.
+    pbp_write_window: Window
+    morning_job_pbp_window: Window
 
     def scoreboard_url(self, yyyymmdd):
         return f"https://site.api.espn.com/apis/site/v2/sports/{self.sport_path}/scoreboard?dates={yyyymmdd}"
@@ -68,6 +78,19 @@ class League:
     def athlete_url(self, athlete_id):
         return (f"https://sports.core.api.espn.com/v2/sports/basketball/leagues/{self.league_slug}"
                 f"/athletes/{athlete_id}?lang=en&region=us")
+
+
+# Plan "Play By Play row writes", Step 0 (owner decision, November 30,
+# 2026). The watcher owns 15:00 to 10:00 UTC: in the 402 games archived
+# from August 24 to November 30, 2026 the earliest tip was 16:30 UTC and the
+# latest 04:00 UTC, and the gate keeps a game for 360 minutes after its tip,
+# which ends at 10:00. The morning job owns 10:30 to 14:45. Nobody writes
+# from 10:00 to 10:30 or from 14:45 to 15:00. Not verified: WNBA tips from
+# May to mid-August; an 11am Eastern tip is 15:00 UTC, the window's first
+# minute. A started game seen outside the window is logged as an error --
+# the signal to move these edges (in both repositories).
+WATCHER_PBP_WINDOW = Window(start=time(15, 0), end=time(10, 0))
+MORNING_JOB_PBP_WINDOW = Window(start=time(10, 30), end=time(14, 45))
 
 
 def _league(team_abbr, **settings):
@@ -82,6 +105,8 @@ WNBA = _league(
     league_slug="wnba",
     # 10-minute quarters: 60-420 seconds left is 3-9 minutes in.
     post_tip_window=(60, 420),
+    pbp_write_window=WATCHER_PBP_WINDOW,
+    morning_job_pbp_window=MORNING_JOB_PBP_WINDOW,
     team_abbr={
         "Las Vegas Aces": "LVA", "New York Liberty": "NYL", "Connecticut Sun": "CON",
         "Indiana Fever": "IN", "Chicago Sky": "CHI", "Atlanta Dream": "ATL",
@@ -108,6 +133,8 @@ NBA = _league(
     # WNBA's numbers here would fire 5-11 minutes in, after most openings
     # are already decided.
     post_tip_window=(180, 540),
+    pbp_write_window=WATCHER_PBP_WINDOW,
+    morning_job_pbp_window=MORNING_JOB_PBP_WINDOW,
     # ESPN's own displayNames ("LA Clippers", not "Los Angeles Clippers")
     # and ESPN's own codes, several of which are not the ones you would
     # guess (GS, NO, NY, SA, UTAH, WSH). bball-bots builds its Game Key

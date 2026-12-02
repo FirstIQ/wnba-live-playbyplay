@@ -69,12 +69,13 @@ import os
 import sys
 import time
 import traceback
-from datetime import datetime
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 import gspread
 import leagues
 import sheets as sheets_client
+import write_window
 from curl_cffi import requests
 from google.oauth2.service_account import Credentials
 from tenacity import (
@@ -111,6 +112,16 @@ PBP_HEADER = ["Event ID", "Date", "Matchup", "Period", "Clock", "Seconds Remaini
 # grown again every night. The same headroom bball-bots' own play-by-play
 # step uses (SCRIPTS/wnba_playbyplay_tab.py).
 PBP_GRID_HEADROOM_ROWS = 5000
+
+# The longest a change to the Play By Play tab can take, retries included,
+# for the clock window (write_window.py): a write is not STARTED unless it
+# would finish inside the watcher's window even if every retry runs.
+#   - the rewrite itself: one values.update, a PUT, retried by sheets.py;
+#   - growing the grid (or creating the tab) first: one batchUpdate, a
+#     POST, never retried -- plus the rewrite (or the header) after it.
+PBP_REWRITE_BUDGET_SECONDS = sheets_client.worst_case_seconds(retried=True)
+PBP_GROW_AND_REWRITE_BUDGET_SECONDS = (sheets_client.worst_case_seconds(retried=False)
+                                       + PBP_REWRITE_BUDGET_SECONDS)
 
 FB_SHEET_NAME = "Live First Basket"
 FB_HEADER = ["Event ID", "Date", "Matchup", "Player", "Athlete ID", "Team", "Position",
@@ -573,14 +584,20 @@ def check_starts_from_nil_nil(plays, team_id_to_name, side_ids):
     raise UntrustedFeed(in_clock_order)
 
 
-def get_or_create_tab(spreadsheet, sheet_name, header, dry_run=False):
+def get_or_create_tab(spreadsheet, sheet_name, header, dry_run=False, may_create=True):
     """The tab, created with its header if it is missing. A dry run creates
-    nothing: it says so and returns None, which reads as an empty tab."""
+    nothing: it says so and returns None, which reads as an empty tab. So
+    does a run told it may not create the tab now (`may_create` False:
+    outside the clock window, for Play By Play)."""
     try:
         return spreadsheet.worksheet(sheet_name)
     except gspread.WorksheetNotFound:
         if dry_run:
             print(f"DRY RUN: would create the '{sheet_name}' tab, which doesn't exist yet.")
+            return None
+        if not may_create:
+            print(f"'{sheet_name}' tab doesn't exist yet -- NOT creating it now (outside this "
+                  f"watcher's window for it); the next poll inside the window will.")
             return None
         print(f"'{sheet_name}' tab doesn't exist yet -- creating it.")
         ws = spreadsheet.add_worksheet(title=sheet_name, rows=2000, cols=len(header))
@@ -609,6 +626,59 @@ def typed_as_text(rows):
     the app and the grader read."""
     return [["'" + cell if isinstance(cell, str) and cell.lstrip().startswith(FORMULA_STARTS) else cell
              for cell in row] for row in rows]
+
+
+def utc_now():
+    """The clock the write window is checked against. Read again right
+    before each write, never cached for the poll."""
+    return datetime.now(timezone.utc)
+
+
+def pbp_window_check(league, budget_seconds, action):
+    """True if the watcher may start `action` on the Play By Play tab now.
+    If not, says so loudly (a GitHub warning annotation) and returns
+    False: the work stays for the next poll inside the window."""
+    allowed, why = write_window.may_write(league.pbp_write_window, utc_now(), budget_seconds)
+    if not allowed:
+        print(f"::warning::{league.name}: NOT {action} '{PBP_SHEET_NAME}': {why}. Nothing in the tab "
+              f"was changed; the next poll inside the window will do it. The tab belongs to "
+              f"bball-bots' morning job from {league.morning_job_pbp_window}.")
+    return allowed
+
+
+def pbp_rewrite(current_rows, updates):
+    """What the one Play By Play write sends, from the tab as just re-read
+    and the games this poll replaces.
+
+    Returns (all_rows, kept_count, range_name, body):
+      - all_rows: every data row the tab should hold, kept rows first;
+      - range_name: A1:K{n}, n = the larger of the rows the tab had and the
+        rows written, both counting the header;
+      - body: the header, all_rows, then blank rows over the old tail --
+        EXACTLY 11 cells in every row, padded with "".
+
+    Why every cell is sent: Sheets skips a cell that is missing or null and
+    keeps what it had; only "" clears it. A short row, or a blank row sent
+    as [], would leave another game's old value (an old K "Y") in place.
+
+    Kept rows are cut to the header's 11 columns: gspread pads every row to
+    the widest row in the tab, so one stray cell in column L would make
+    every row 12 wide, and Sheets refuses (400) a 12-wide row sent to an A:K
+    range. Rows with nothing in A:K are dropped."""
+    width = len(PBP_HEADER)
+
+    def eleven(row):
+        cells = ["" if cell is None else cell for cell in list(row)[:width]]
+        return cells + [""] * (width - len(cells))
+
+    kept_rows = [eleven(r) for r in current_rows
+                 if any(cell not in ("", None) for cell in list(r)[:width]) and r[0] not in updates]
+    all_rows = kept_rows + [eleven(row) for rows in updates.values() for row in rows]
+    old_end = 1 + len(current_rows)
+    new_end = 1 + len(all_rows)
+    last_row = max(old_end, new_end)
+    blank_rows = [[""] * width for _ in range(last_row - new_end)]
+    return all_rows, len(kept_rows), f"A1:K{last_row}", [list(PBP_HEADER)] + all_rows + blank_rows
 
 
 def data_rows(ws):
@@ -673,7 +743,9 @@ def main():
     print("Checking today's scoreboard for live/finished games...")
     events = get_todays_events()
 
-    pbp_ws = get_or_create_tab(spreadsheet, PBP_SHEET_NAME, PBP_HEADER, dry_run)
+    pbp_ws = get_or_create_tab(
+        spreadsheet, PBP_SHEET_NAME, PBP_HEADER, dry_run,
+        may_create=dry_run or pbp_window_check(league, PBP_GROW_AND_REWRITE_BUDGET_SECONDS, "creating"))
     existing_rows = data_rows(pbp_ws)
 
     fb_ws = get_or_create_tab(spreadsheet, FB_SHEET_NAME, FB_HEADER, dry_run)
@@ -724,6 +796,17 @@ def main():
         home = get_abbr(home_c["displayName"], home_c.get("abbreviation", ""))
         away = get_abbr(away_c["displayName"], away_c.get("abbreviation", ""))
         games.append((event, event["id"], f"{away} @ {home}", state))
+
+    # The clock window assumes no regular-season game is under way outside
+    # it. One that is means the window's edges are wrong for this league:
+    # its plays wait for the window (or the morning job), so say so loudly.
+    seen_at = utc_now()
+    if games and not league.pbp_write_window.contains(seen_at):
+        names = ", ".join(f"{m} ({state})" for _, _, m, state in games)
+        print(f"::error::{league.name}: started regular-season game(s) seen at {seen_at:%H:%M} UTC, "
+              f"outside this watcher's window for '{PBP_SHEET_NAME}' ({league.pbp_write_window}): "
+              f"{names}. Their plays are not written until the window opens. Move the window's "
+              f"edges in BOTH repositories (leagues.py here, bball-bots' morning job).")
 
     # The post-tip refresh: ONE dispatch per poll, covering every game that
     # is a few minutes into Q1 and has not had one. It used to be one per
@@ -856,6 +939,7 @@ def main():
                          values=typed_as_text([["" if c is None else c for c in cells]]),
                          value_input_option="USER_ENTERED")
 
+    pbp_write_skipped = False
     if updates:
         # RE-READ before writing back, and rebuild from the fresh copy.
         #
@@ -871,12 +955,13 @@ def main():
         # wnba_playbyplay_tab.py appends historical games as step 7 of its
         # daily run. GitHub concurrency groups are scoped per-repo, so this
         # repo's `live-pbp` group cannot see that job and provides no
-        # protection against it. Today's clocks keep them apart (8:17am ET
-        # vs. game hours) but nothing enforces that, and a workflow_dispatch
-        # answers to no clock at all.
+        # protection against it. What keeps them apart is the clock window
+        # (write_window.py): this watcher writes the tab only from 15:00 to
+        # 10:00 UTC, the morning job only from 10:30 to 14:45, and every run
+        # -- a workflow_dispatch included -- checks it before writing.
         #
-        # Re-reading immediately before the write is what makes the window
-        # small enough not to matter, rather than relying on the schedule.
+        # The re-read is still what this write is built from: it is the
+        # tab as it stands, whatever an earlier window left in it.
         current_rows = data_rows(pbp_ws)
 
         appeared = len(current_rows) - len(existing_rows)
@@ -885,29 +970,24 @@ def main():
                   f"started -- most likely the main pipeline's own play-by-play step. "
                   f"Merging them in rather than overwriting them.")
 
-        # Kept rows are cut to the header's 11 columns: gspread pads every
-        # row to the widest row in the tab, so one stray cell in column L
-        # would make every row 12 wide, and Sheets refuses (400) a 12-wide
-        # row sent to an A:K range. Rows with nothing in A:K are dropped.
+        all_rows, kept_count, range_name, body = pbp_rewrite(current_rows, updates)
         width = len(PBP_HEADER)
-        kept_rows = [list(r[:width]) for r in current_rows
-                     if any(cell != "" for cell in r[:width]) and r[0] not in updates]
-        # No None reaches the write: Sheets skips a null and keeps the old
-        # cell, which (no clear()) can be another game's value.
-        all_rows = [["" if cell is None else cell for cell in row]
-                    for row in kept_rows + [row for rows in updates.values() for row in rows]]
-        counts = (f"{len(all_rows)} data row(s) ({len(kept_rows)} kept, "
-                  f"{len(all_rows) - len(kept_rows)} for {len(updates)} updated game(s))")
+        counts = (f"{len(all_rows)} data row(s) ({kept_count} kept, "
+                  f"{len(all_rows) - kept_count} for {len(updates)} updated game(s))")
 
         # ONE write, from A1: the header, every row, then blank rows over
         # whatever the old tab held below the new end (a re-fetched game can
         # come back shorter, and blank rows read back as nothing). There is
         # no clear(): Sheets applies a values.update whole or not at all, so
-        # a failed write leaves the tab as it was, and the next poll still
-        # reads every earlier day's rows.
-        old_end = 1 + len(current_rows)
-        blank_rows = [[""] * width for _ in range(max(0, old_end - (1 + len(all_rows))))]
-        last_row = 1 + len(all_rows) + len(blank_rows)
+        # a write rejected before it commits leaves the tab as it was, and
+        # one that commits and then errors leaves it fully rewritten.
+        #
+        # sheets.py sends a failed PUT again, from this same body. That is
+        # safe only because nobody else writes the tab while this watcher's
+        # clock window is open (write_window.py): a replay over a row the
+        # morning job added in between would erase it. So the write is not
+        # started unless it and every retry can finish inside the window.
+        last_row = len(body)
 
         # Sheets REFUSES a write past the tab's grid; it does not grow the
         # tab. So the tab is grown BEFORE the write, to cover the last row
@@ -920,23 +1000,35 @@ def main():
         grow_to = rows_needed + PBP_GRID_HEADROOM_ROWS if rows_needed > grid_rows else None
 
         if dry_run:
+            allowed, why = write_window.may_write(league.pbp_write_window, utc_now(),
+                                                  PBP_GROW_AND_REWRITE_BUDGET_SECONDS if grow_to
+                                                  else PBP_REWRITE_BUDGET_SECONDS)
+            print(f"DRY RUN: the clock window ({league.pbp_write_window}) would "
+                  + ("allow this write now." if allowed else f"NOT allow this write now: {why}."))
             if grow_to:
                 print(f"DRY RUN: would first grow '{PBP_SHEET_NAME}' from {grid_rows} to {grow_to} rows "
                       f"(the rewrite needs {rows_needed}).")
             print(f"DRY RUN: would rewrite '{PBP_SHEET_NAME}': {counts}; the tab's grid has "
                   f"{grid_rows} row(s). The new rows:")
-            for row in all_rows[len(kept_rows):]:
+            for row in all_rows[kept_count:]:
                 print(f"    {row}")
+        elif not pbp_window_check(league, PBP_GROW_AND_REWRITE_BUDGET_SECONDS if grow_to
+                                  else PBP_REWRITE_BUDGET_SECONDS, "rewriting"):
+            pbp_write_skipped = True
         else:
             if grow_to:
                 print(f"  Growing '{PBP_SHEET_NAME}' from {grid_rows} to {grow_to} rows before the rewrite "
                       f"(it needs {rows_needed}).")
                 pbp_ws.resize(rows=grow_to)
-            print(f"Writing Play By Play: {len(kept_rows)} untouched row(s) kept, {len(updates)} game(s) updated.")
+            # Checked again immediately before the write call: growing the
+            # grid took time of its own.
+            if grow_to and not pbp_window_check(league, PBP_REWRITE_BUDGET_SECONDS, "rewriting"):
+                pbp_write_skipped = True
+        if not dry_run and not pbp_write_skipped:
+            print(f"Writing Play By Play: {kept_count} untouched row(s) kept, {len(updates)} game(s) updated.")
             started = time.monotonic()
             try:
-                pbp_ws.update(range_name=f"A1:K{last_row}", values=[PBP_HEADER] + all_rows + blank_rows,
-                              value_input_option="RAW")
+                pbp_ws.update(range_name=range_name, values=body, value_input_option="RAW")
             except Exception:
                 # Said here too, before the error ends the run.
                 print(f"Play By Play rewrite [{league.key}]: FAILED {time.monotonic() - started:.2f}s in, "
@@ -960,8 +1052,14 @@ def main():
                 print(f"  WARNING: expected {len(all_rows)} data row(s) in '{PBP_SHEET_NAME}' "
                       f"after the rewrite, found {written}. Another writer may have changed the tab "
                       f"during this write -- check it before trusting live grading.")
-    else:
+    if not updates:
         print("No new plays to write.")
+
+    # The rows of the games this poll was to write are NOT on the sheet when
+    # the window stopped the write, so their grading waits for the poll
+    # that writes them. Games already on the sheet are still dispatched.
+    if pbp_write_skipped:
+        grade_ready = [(event_id, matchup) for event_id, matchup in grade_ready if event_id not in updates]
 
     # Only now that the plays are actually on the sheet is it safe to ask
     # the main pipeline to grade off them. One dispatch covers every game

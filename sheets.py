@@ -56,6 +56,27 @@ _RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 # call answers in well under a second; 60s is far past a slow one.
 REQUEST_TIMEOUT_SECONDS = 60
 
+# The retry policy, named so its worst case can be computed (see
+# worst_case_seconds()). tenacity's wait_exponential_jitter waits
+# initial * 2**n plus up to `jitter` seconds, capped at `max`.
+MAX_ATTEMPTS = 5
+BACKOFF_INITIAL_SECONDS = 5
+BACKOFF_MAX_SECONDS = 60
+BACKOFF_JITTER_SECONDS = 1
+
+
+def worst_case_seconds(retried):
+    """The longest one request can take before it gives up: every attempt
+    running to the request timeout, plus the longest backoff between them.
+    About 6 minutes for a retried request (GET, PUT), 60s for one that is
+    not (POST). The watcher's clock window (write_window.py) uses this to
+    refuse to START a write whose retries could run past the window."""
+    if not retried:
+        return REQUEST_TIMEOUT_SECONDS
+    waits = sum(min(BACKOFF_INITIAL_SECONDS * 2 ** n, BACKOFF_MAX_SECONDS) + BACKOFF_JITTER_SECONDS
+                for n in range(MAX_ATTEMPTS - 1))
+    return MAX_ATTEMPTS * REQUEST_TIMEOUT_SECONDS + waits
+
 
 def _status_code(exc):
     """The HTTP status of a failed request, or None.
@@ -168,8 +189,9 @@ def authorize(creds, read_only=False):
     inner = transport.request
 
     @retry(
-        stop=stop_after_attempt(5),
-        wait=wait_exponential_jitter(initial=5, max=60),
+        stop=stop_after_attempt(MAX_ATTEMPTS),
+        wait=wait_exponential_jitter(initial=BACKOFF_INITIAL_SECONDS, max=BACKOFF_MAX_SECONDS,
+                                     jitter=BACKOFF_JITTER_SECONDS),
         retry=retry_if_exception(_is_retryable),
         reraise=True,
     )

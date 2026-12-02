@@ -136,9 +136,32 @@ stops and the tracker quietly goes back to depending on the cron alone.
 - **Sheets refuses a write past a tab's grid; it does not grow the tab.**
   So the tab is grown (by what it needs plus 5,000 rows) *before* the
   rewrite; if growing fails the run stops with the tab untouched.
+- **One writer at a time on `Play By Play`, by the clock (UTC).** This
+  watcher may change the tab only from **15:00 to 10:00** the next day;
+  `bball-bots`' morning job only from **10:30 to 14:45**; nobody from 10:00
+  to 10:30 or 14:45 to 15:00. The two repos cannot share a lock, and a
+  retried full-tab write would erase a row the other writer added between
+  the commit and the retry. The clock is checked immediately before each
+  write, and a write is started only if it and every retry `sheets.py`
+  could make of it (up to 379s, 439s when the grid must grow) finish inside
+  the window. It holds for every run, `workflow_dispatch` included.
+  Outside the window a poll still reads, captures and dispatches, but
+  changes nothing in the tab: it logs a `::warning::`, holds back grading
+  for the games it could not write, and the next poll inside the window
+  writes them. A started regular-season game seen outside the window is
+  logged as an `::error::`: the signal to move the edges. The windows are
+  in `leagues.py` (one per league); the morning job's numbers are copied
+  from `bball-bots`, and `tests/test_write_window.py` fails if the two
+  overlap. **Change both repos together.** Dry runs are never blocked; they
+  say whether a real run could write now. The other tabs (`Live First
+  Basket`, the two dispatch logs) are not covered: only this watcher
+  writes them, and they are appended (a POST, never retried).
 - **The `Play By Play` rewrite is one write, with no `clear()`.** A single
-  update from `A1` carries the header, every row, and blank rows over any
-  old rows below the new end. Sheets applies it whole or not at all, so a
+  `values.update` (RAW) of `A1:K{n}`, `n` the larger of the rows the tab had
+  and the rows written, carries the header, every row, and blank rows over
+  any old rows below the new end. Every row is exactly 11 cells, padded
+  with `""`: Sheets keeps a cell a write leaves out and clears only on `""`.
+  Sheets applies it whole or not at all, so a
   run that dies mid-write leaves the tab as it was or fully rewritten, never
   empty. Kept rows are cut to the 11 header columns (a stray cell in column L
   would otherwise make Sheets refuse the write), and rows blank in A:K are
