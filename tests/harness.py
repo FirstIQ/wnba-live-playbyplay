@@ -35,6 +35,12 @@ class GridLimitExceeded(Exception):
     grid: it refuses the write, it does not grow the tab."""
 
 
+class CommittedThenFailed(Exception):
+    """A write Google APPLIED and then answered with an error (a 503 after
+    the commit, a reply lost on the way back). Not the same as a write it
+    refused: the tab has changed."""
+
+
 class RangeWidthExceeded(Exception):
     """What Sheets answers (a 400) when a write sends a row wider than the
     columns its range names, e.g. 12 cells to A2:K12. It refuses the whole
@@ -77,6 +83,18 @@ class FakeWorksheet:
         self.fail_on = None
         self.fail_writes = False
         self.sent = []  # (range_name, widest row) for every update() asked for
+        # An update that is APPLIED and then raises CommittedThenFailed:
+        # an exact op ("update:A1") or a method name ("update").
+        self.commit_then_fail_on = None
+        # sheets.py sends a failed PUT again, from the same body, without
+        # reading the tab first. Set this to a callable to model it: an
+        # update is applied, answered with a 503, the callable runs (another
+        # writer, in between), and the same body is applied again.
+        self.replay_after_commit = None
+        # gspread pads every row it reads to the widest row in the tab; the
+        # Sheets API itself does not (it drops each row's trailing empty
+        # cells). False hands back the API's ragged rows.
+        self.pad_reads = True
 
     @property
     def writes(self):
@@ -97,6 +115,8 @@ class FakeWorksheet:
                 n -= 1
             return n
 
+        if not self.pad_reads:
+            return [r[:used(r)] for r in rows]
         width = max((used(r) for r in rows), default=0)
         return [r[:width] + [""] * (width - len(r[:width])) for r in rows]
 
@@ -167,6 +187,18 @@ class FakeWorksheet:
         if first + len(values) > self.row_count:
             raise GridLimitExceeded(f"{range_name} exceeds grid limits. Max rows: {self.row_count}")
         self.ops.append(f"update:{range_name}")
+        self._apply(first, start_col, values, value_input_option)
+        op = f"update:{range_name.split(':')[0]}"
+        if self.replay_after_commit is not None:
+            # Committed; Google answered 503; sheets.py backs off and sends
+            # the same body again -- after whatever ran in between.
+            self.replay_after_commit()
+            self.ops.append(f"update:{range_name}")
+            self._apply(first, start_col, values, value_input_option)
+        if self.commit_then_fail_on is not None and self.commit_then_fail_on in (op, "update"):
+            raise CommittedThenFailed(f"{op} was applied, then the reply failed")
+
+    def _apply(self, first, start_col, values, value_input_option):
         while len(self.values) < first + len(values):
             self.values.append([])
         col = _column_number(start_col) - 1
