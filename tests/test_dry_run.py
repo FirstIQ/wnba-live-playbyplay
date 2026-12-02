@@ -83,7 +83,7 @@ class TestADryPoll:
         assert "would create the 'Post-Tip Dispatch Log' tab" in out
         assert "would dispatch intraday-updates.yml" in out
         assert "would dispatch live-grading.yml" in out
-        assert "would rewrite 'Play By Play': 11 data row(s)" in out
+        assert "would send ONE batchUpdate to 'Play By Play' (2 request(s)): 0 game(s) swapped, 2 appended" in out
 
     def test_it_reports_dispatches_even_without_a_token(self, monkeypatch, dry, capsys):
         """The dry-run workflow step is never given the token."""
@@ -105,7 +105,7 @@ class TestADryPoll:
             side_effect=RuntimeError("Drive API has not been used in project 123456789012"))
         world.run(monkeypatch)
         out = capsys.readouterr().out
-        assert "can edit this sheet: unknown (RuntimeError)" in out and "would rewrite 'Play By Play'" in out
+        assert "can edit this sheet: unknown (RuntimeError)" in out and "would send ONE batchUpdate" in out
         # Drive's own words name the file and the Google Cloud project.
         assert "123456789012" not in out
 

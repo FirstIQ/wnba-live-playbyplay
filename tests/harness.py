@@ -67,12 +67,18 @@ def _is_blank(row):
 
 # The worksheet methods that change the tab. fail_on = "*" (or
 # fail_writes = True) makes every one of them fail.
-WRITE_OPS = ("clear", "resize", "update", "append_row", "append_rows", "batch_clear")
+WRITE_OPS = ("clear", "resize", "update", "append_row", "append_rows", "batch_clear", "batch_update")
+
+
+class BatchRejected(Exception):
+    """What Sheets answers (a 400) when one request in a batchUpdate is
+    invalid. It refuses the WHOLE batch: nothing in the spreadsheet changes."""
 
 
 class FakeWorksheet:
-    def __init__(self, title, values, row_count=5000):
+    def __init__(self, title, values, row_count=5000, sheet_id=0):
         self.title = title
+        self.id = sheet_id
         self.values = [list(r) for r in values]
         self.row_count = row_count
         self.ops = []
@@ -95,6 +101,17 @@ class FakeWorksheet:
         # Sheets API itself does not (it drops each row's trailing empty
         # cells). False hands back the API's ragged rows.
         self.pad_reads = True
+        # Every batchUpdate body sent to this tab, in order.
+        self.batches = []
+        # A held response: runs inside batch_update, AFTER the caller's last
+        # read and BEFORE the batch is applied -- another writer committing
+        # in between. Called with this worksheet.
+        self.before_batch = None
+        # Runs after a batch is applied and before its reply: another writer
+        # committing in between. With commit_then_fail_on, the reply is then
+        # an error. (sheets.py never sends a POST twice, so unlike update()
+        # nothing is replayed.)
+        self.after_batch_commit = None
 
     @property
     def writes(self):
@@ -214,10 +231,145 @@ class FakeWorksheet:
             self.values[first + offset] = old[:col] + typed + old[col + len(typed):]
         self._drop_trailing_blank_rows()
 
+    # --- spreadsheets.batchUpdate, as it applies to this tab -------------------
+
+    def _batch(self, requests):
+        """Applies one batchUpdate's requests to this tab, in order, ALL OR
+        NOTHING: they are applied to a copy, which replaces the tab only if
+        every request is valid. The rules are the Sheets API's:
+
+        - deleteDimension / insertDimension (ROWS) remove or add grid rows;
+          the grid (row_count) shrinks or grows with them, and a range past
+          the grid is refused;
+        - updateCells with fields "userEnteredValue" sets the cells it lists
+          and leaves every other cell alone; a row past the grid is refused;
+        - appendCells writes after the last row that has data in ANY column
+          (not after the grid, not after column A's last value), and adds
+          grid rows when it needs them.
+
+        A string sent as stringValue is stored as text, never run as a
+        formula; numberValue is stored as a number."""
+        # A shallow copy: put() replaces a row it changes and never edits one
+        # in place, so the tab is untouched until the batch is accepted, and
+        # a row the batch does not reach stays the very same object.
+        values = list(self.values)
+        row_count = self.row_count
+
+        def cells_of(row):
+            out = []
+            for cell in row.get("values", []):
+                entered = cell.get("userEnteredValue")
+                if entered is None:
+                    out.append(None)  # not listed: the cell keeps what it had
+                elif set(entered) == {"stringValue"}:
+                    out.append(str(entered["stringValue"]))
+                elif set(entered) == {"numberValue"}:
+                    out.append(entered["numberValue"])
+                else:
+                    raise BatchRejected(f"the fake does not model userEnteredValue {entered!r}")
+            return out
+
+        def put(r, col, cells):
+            while len(values) <= r:
+                values.append([])
+            old = list(values[r])
+            old += [""] * (col + len(cells) - len(old))
+            for j, cell in enumerate(cells):
+                if cell is not None:
+                    old[col + j] = cell
+            values[r] = old
+
+        def last_row_with_data():
+            for i in range(len(values) - 1, -1, -1):
+                if not _is_blank(values[i]):
+                    return i + 1
+            return 0
+
+        for request in requests:
+            if len(request) != 1:
+                raise BatchRejected(f"one request must name one kind: {sorted(request)}")
+            kind, body = next(iter(request.items()))
+            if kind in ("deleteDimension", "insertDimension"):
+                rng = body["range"]
+                if rng.get("sheetId") != self.id or rng.get("dimension") != "ROWS":
+                    raise BatchRejected(f"{kind}: wrong sheet or dimension: {rng}")
+                start, end = rng["startIndex"], rng["endIndex"]
+                if not 0 <= start < end:
+                    raise BatchRejected(f"{kind}: empty or negative range {start}-{end}")
+                if kind == "deleteDimension":
+                    if end > row_count:
+                        raise BatchRejected(f"deleteDimension: rows {start}-{end} past the grid ({row_count})")
+                    if end - start >= row_count:
+                        raise BatchRejected("deleteDimension: cannot delete every row of a sheet")
+                    del values[start:end]
+                    row_count -= end - start
+                else:
+                    if start > row_count:
+                        raise BatchRejected(f"insertDimension: row {start} past the grid ({row_count})")
+                    if start < len(values):
+                        values[start:start] = [[] for _ in range(end - start)]
+                    row_count += end - start
+            elif kind == "updateCells":
+                if body.get("fields") != "userEnteredValue":
+                    raise BatchRejected(f"updateCells: fields {body.get('fields')!r}")
+                start = body["start"]
+                if start.get("sheetId") != self.id:
+                    raise BatchRejected("updateCells: wrong sheet")
+                rows = body["rows"]
+                if start["rowIndex"] + len(rows) > row_count:
+                    raise BatchRejected(f"updateCells: rows past the grid ({row_count})")
+                for i, row in enumerate(rows):
+                    put(start["rowIndex"] + i, start.get("columnIndex", 0), cells_of(row))
+            elif kind == "appendCells":
+                if body.get("fields") != "userEnteredValue" or body.get("sheetId") != self.id:
+                    raise BatchRejected(f"appendCells: wrong sheet or fields: {body.get('fields')!r}")
+                at = last_row_with_data()
+                del values[at:]  # anything below is blank
+                for i, row in enumerate(body["rows"]):
+                    put(at + i, 0, cells_of(row))
+                row_count = max(row_count, at + len(body["rows"]))
+            else:
+                raise BatchRejected(f"the fake does not model {kind}")
+
+        while values and _is_blank(values[-1]):
+            values.pop()
+        return values, row_count
+
+    def batch_update(self, requests):
+        """One batchUpdate (a POST) holding `requests` for this tab."""
+        self.batches.append(requests)
+        if self.before_batch is not None:
+            self.before_batch(self)
+        self._maybe_fail("batch_update")
+        self.values, self.row_count = self._batch(requests)  # raises before changing anything
+        self.ops.append("batch_update")
+        if self.after_batch_commit is not None:
+            self.after_batch_commit()
+        if self.commit_then_fail_on in ("batch_update", "*"):
+            raise CommittedThenFailed("batch_update was applied, then the reply failed")
+
+
 class FakeSpreadsheet:
     def __init__(self, tabs):
-        self.tabs = {title: FakeWorksheet(title, values) for title, values in tabs.items()}
+        self.tabs = {title: FakeWorksheet(title, values, sheet_id=n)
+                     for n, (title, values) in enumerate(tabs.items(), start=100)}
         self.created = []
+        self.batch_bodies = []
+
+    def batch_update(self, body):
+        """spreadsheets.batchUpdate: one POST, applied whole or not at all.
+        Every request here must name the same tab (all this watcher sends)."""
+        self.batch_bodies.append(body)
+        requests = body["requests"]
+        ids = set()
+        for request in requests:
+            inner = next(iter(request.values()))
+            ids.add(inner.get("sheetId", inner.get("range", {}).get("sheetId", inner.get("start", {}).get("sheetId"))))
+        tabs = [ws for ws in self.tabs.values() if ws.id in ids]
+        if len(ids) != 1 or len(tabs) != 1:
+            raise BatchRejected(f"the fake models a batch for exactly one existing tab, got sheet ids {ids}")
+        tabs[0].batch_update(requests)
+        return {"replies": [{} for _ in requests]}
 
     def worksheet(self, title):
         if title not in self.tabs:
@@ -226,7 +378,7 @@ class FakeSpreadsheet:
 
     def add_worksheet(self, title, rows, cols):
         self.created.append(title)
-        self.tabs[title] = FakeWorksheet(title, [], row_count=rows)
+        self.tabs[title] = FakeWorksheet(title, [], row_count=rows, sheet_id=100 + len(self.tabs))
         return self.tabs[title]
 
 

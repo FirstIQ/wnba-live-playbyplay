@@ -1,16 +1,16 @@
 """
-Step 1: the Play By Play rewrite is ONE values.update (RAW) of A1:K{n},
-with no clear(), and every row it sends is exactly 11 cells.
+Step 1 made the Play By Play write ONE call with no clear(); Step 2 keeps
+that and makes the call a batchUpdate of only the games that changed
+(tests/test_row_writes.py). What Step 1 pinned still holds and is checked
+here against Step 2's write:
 
-WHY 11 cells: Sheets skips a cell that is missing or null and keeps what it
-had; only "" clears it. A short row, or a blank row sent as [], leaves the
-old value under it in place -- e.g. another game's K "Y" next to a row that
-should have none. n is the larger of the rows the tab had and the rows
-written, so blank rows cover the old tail.
-
-WHY the two failure tests: a write Google REJECTS leaves the old tab; a
-write it APPLIES and then answers with an error leaves the complete new
-tab. Both are atomic; only the first is "unchanged".
+- no clear(), one write call;
+- no old cell survives under a new row: Sheets skips a cell that is missing
+  or null and keeps what it had; only "" clears it. Step 2 inserts fresh
+  rows and writes all 11 typed cells of each;
+- a write Google REJECTS leaves the old tab; a write it APPLIES and then
+  answers with an error leaves the complete new tab, and the next poll
+  adds nothing. Both are atomic; only the first is "unchanged".
 
     pip install pytest && python -m pytest tests/ -q
 """
@@ -39,38 +39,6 @@ def test_the_fake_reads_back_no_trailing_empty_rows():
     assert ws.get_all_values() == [["a"]]
 
 
-# --- the body ------------------------------------------------------------------
-
-
-def test_every_row_sent_is_exactly_11_cells():
-    short = EARLIER[0][:9]  # no J, no K
-    all_rows, kept, range_name, body = live.pbp_rewrite([short, [*EARLIER[1], "note"]], {"501": TODAYS_ROWS})
-    assert range_name == f"A1:K{len(body)}"
-    assert all(len(row) == 11 for row in body), [len(r) for r in body]
-    assert body[1] == short + ["", ""]
-    assert all(cell is not None for row in body for cell in row)
-
-
-def test_n_is_the_larger_of_the_old_rows_and_the_new_rows():
-    current = [*EARLIER, *STALE_CAPTURE]                  # 7 data rows
-    _, _, range_name, body = live.pbp_rewrite(current, {"501": TODAYS_ROWS})
-    assert range_name == "A1:K8"                         # header + 7: covers the old tail
-    assert body[-2:] == [[""] * 11, [""] * 11]
-
-    _, _, range_name, _ = live.pbp_rewrite(EARLIER, {"501": TODAYS_ROWS})
-    assert range_name == "A1:K6"                         # header + 5 new: grows
-
-
-def test_a_rewrite_down_to_the_header_alone():
-    """The only game in the tab comes back with no rows: the tab is left
-    with its header and nothing under it."""
-    ws = FakeWorksheet("Play By Play", [H, *STALE_CAPTURE])
-    _, _, range_name, body = live.pbp_rewrite(STALE_CAPTURE, {"501": []})
-    assert range_name == "A1:K6"
-    ws.update(range_name=range_name, values=body, value_input_option="RAW")
-    assert ws.get_all_values() == [H]
-
-
 # --- end to end ------------------------------------------------------------------
 
 
@@ -78,14 +46,15 @@ def test_one_write_call_and_no_clear(monkeypatch):
     world = poll_world([H, *EARLIER, *STALE_CAPTURE]).run(monkeypatch)
 
     writes = pbp(world).writes
-    assert writes == ["update:A1:K8"], writes
+    assert writes == ["batch_update"], writes
     assert "clear" not in writes
 
 
-def test_a_kept_short_row_ends_with_k_empty(monkeypatch):
+def test_a_short_row_keeps_k_empty_and_new_rows_keep_no_old_cell(monkeypatch):
     """The Sheets API hands rows back without their trailing empty cells.
-    399's row has no K; it moves up onto a row whose K was "Y". Sent short,
-    that "Y" would stay next to it."""
+    399's row has no K. Step 2 does not rewrite it at all (it stays exactly
+    as it was, K still empty), and 501's new rows are inserted fresh, with
+    all 11 cells written: no stale cell under them."""
     no_k = EARLIER[1][:10]
     world = poll_world([H, *STALE_CAPTURE, no_k])
     pbp(world).pad_reads = False
@@ -93,27 +62,27 @@ def test_a_kept_short_row_ends_with_k_empty(monkeypatch):
     world.run(monkeypatch)
 
     tab = world.tab("Play By Play")
-    assert tab[1][:10] == no_k
-    assert tab[1][10] == "", f"an old K value survived: {tab[1]!r}"
-    assert tab[2:] == TODAYS_ROWS
+    assert tab[1:4] == TODAYS_ROWS
+    assert all(len(r) == 11 for r in tab[1:4])
+    assert tab[4] == no_k, f"the short row changed: {tab[4]!r}"
 
 
-def test_the_same_body_written_twice_gives_the_same_tab(monkeypatch):
-    """sheets.py replays a PUT after a 503. With nobody else writing (the
-    window), the replay changes nothing."""
-    once = poll_world([H, *EARLIER, *STALE_CAPTURE]).run(monkeypatch)
-    twice = poll_world([H, *EARLIER, *STALE_CAPTURE])
-    pbp(twice).replay_after_commit = lambda: None
-    twice.run(monkeypatch)
+def test_the_write_is_never_sent_twice(monkeypatch):
+    """Step 1's PUT was replayed by sheets.py after a 503. Step 2's
+    batchUpdate is a POST: sent once, whatever the answer. (Replaying a swap
+    would delete rows by row numbers its first send already moved.)"""
+    world = poll_world([H, *EARLIER, *STALE_CAPTURE])
+    pbp(world).replay_after_commit = lambda: None   # only update() honours this: none is sent
+    world.run(monkeypatch)
 
-    assert pbp(twice).writes == ["update:A1:K8", "update:A1:K8"]
-    assert twice.tab("Play By Play") == once.tab("Play By Play")
+    assert pbp(world).writes == ["batch_update"]
+    assert len(pbp(world).batches) == 1
 
 
 def test_a_write_rejected_before_it_commits_leaves_the_old_tab(monkeypatch):
     before = [H, *EARLIER, *STALE_CAPTURE]
     world = poll_world(before)
-    pbp(world).fail_on = "update"
+    pbp(world).fail_on = "batch_update"
 
     with pytest.raises(RuntimeError):
         world.run(monkeypatch)
@@ -123,7 +92,7 @@ def test_a_write_rejected_before_it_commits_leaves_the_old_tab(monkeypatch):
 
 def test_a_write_that_commits_then_errors_leaves_the_new_tab_and_the_next_poll_adds_nothing(monkeypatch):
     world = poll_world([H, *EARLIER, *STALE_CAPTURE])
-    pbp(world).commit_then_fail_on = "update"
+    pbp(world).commit_then_fail_on = "batch_update"
 
     with pytest.raises(CommittedThenFailed):
         world.run(monkeypatch)

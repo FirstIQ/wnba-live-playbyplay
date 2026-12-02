@@ -7,10 +7,11 @@ WHY: found by the review of the two-league change (November 16, 2026).
    GAME, so five 7:00 tips started five identical intraday runs in the
    pipeline within seconds, each rewriting the same tabs and each spending
    odds credits. It now fires once per POLL.
-2. The rewrite clears the tab and then writes rows 2..n. Sheets refuses a
-   write past the tab's grid instead of growing it, so the first rewrite
-   that outgrew the grid would clear the tab and then fail, and the next
-   poll would take the empty tab as the truth. The tab is grown first.
+2. The rewrite cleared the tab and then wrote rows 2..n. Sheets refuses a
+   values.update past the tab's grid instead of growing it, so the first
+   rewrite that outgrew the grid would clear the tab and then fail, and the
+   next poll would take the empty tab as the truth. Step 2's batchUpdate
+   grows the grid itself (insertDimension, appendCells), in the same call.
 3. A real run with no dispatch token must dispatch nothing.
 
     pip install pytest && python -m pytest tests/ -q
@@ -22,7 +23,7 @@ import pytest
 
 import leagues
 import wnba_playbyplay_live as live
-from harness import GridLimitExceeded, STAMP, TODAY, World, event, play, summary, team
+from harness import BatchRejected, GridLimitExceeded, STAMP, TODAY, World, event, play, summary, team
 from test_live_main import wnba_world
 
 BOS = team("2", "Boston Celtics", "BOS")
@@ -89,45 +90,51 @@ class TestPostTipDispatch:
 
 
 class TestTheTabsGrid:
-    """wnba_world's rewrite writes 11 data rows: 12 with the header."""
+    """wnba_world's write leaves 11 data rows: 12 with the header."""
 
-    def test_a_rewrite_that_fits_does_not_touch_the_grid(self, monkeypatch):
+    def test_a_write_that_fits_does_not_touch_the_grid(self, monkeypatch):
         world = wnba_world()
         world.spreadsheet.tabs["Play By Play"].row_count = 12
         world.run(monkeypatch)
         assert not any(op.startswith("resize") for op in world.spreadsheet.tabs["Play By Play"].ops)
+        assert world.spreadsheet.tabs["Play By Play"].row_count == 12
 
-    def test_a_rewrite_past_the_grid_grows_the_tab_before_it_writes(self, monkeypatch):
+    def test_a_write_past_the_grid_grows_the_tab_in_the_same_call(self, monkeypatch):
         world = wnba_world()
         tab = world.spreadsheet.tabs["Play By Play"]
         tab.row_count = 11  # one row short
 
         world.run(monkeypatch)
 
-        assert tab.writes == ["resize:5012", "update:A1:K12"]
-        assert len(tab.values) == 12
+        assert tab.writes == ["batch_update"]
+        assert len(tab.values) == 12 and tab.row_count == 12
 
     def test_the_fake_sheet_really_does_refuse_a_write_past_its_grid(self):
-        """Or the test above would pass with the growing removed."""
+        """updateCells past the grid is refused; only insertDimension and
+        appendCells add rows. Or the test above could pass on a fake that
+        grows anything."""
         world = wnba_world()
         tab = world.spreadsheet.tabs["Play By Play"]
         tab.row_count = 11
         with pytest.raises(GridLimitExceeded):
             tab.update(range_name="A2:K12", values=[[""]] * 11)
+        with pytest.raises(BatchRejected):
+            tab.batch_update([{"updateCells": {"start": {"sheetId": tab.id, "rowIndex": 11, "columnIndex": 0},
+                                               "rows": [{"values": []}], "fields": "userEnteredValue"}}])
 
-    def test_if_the_tab_cannot_be_grown_nothing_is_cleared(self, monkeypatch):
+    def test_if_the_write_is_refused_nothing_changes(self, monkeypatch):
         world = wnba_world()
         tab = world.spreadsheet.tabs["Play By Play"]
         tab.row_count = 11
-        tab.fail_on = "resize"
+        tab.fail_on = "batch_update"
         before = [list(r) for r in tab.values]
 
-        with pytest.raises(RuntimeError, match="resize failed"):
+        with pytest.raises(RuntimeError, match="batch_update failed"):
             world.run(monkeypatch)
 
-        assert tab.values == before and "clear" not in tab.ops
+        assert tab.values == before and tab.row_count == 11 and "clear" not in tab.ops
 
-    def test_a_dry_run_says_it_would_grow_the_tab_and_does_not(self, monkeypatch, capsys):
+    def test_a_dry_run_reports_the_grid_and_changes_nothing(self, monkeypatch, capsys):
         monkeypatch.setenv("FIRSTIQ_DRY_RUN", "1")
         world = wnba_world()
         tab = world.spreadsheet.tabs["Play By Play"]
@@ -135,21 +142,21 @@ class TestTheTabsGrid:
 
         world.run(monkeypatch)
 
-        assert "would first grow 'Play By Play' from 11 to 5012 rows" in capsys.readouterr().out
+        assert "the tab's grid has 11 row(s)" in capsys.readouterr().out
         assert tab.writes == [] and tab.row_count == 11
 
 
-def test_a_rewrite_that_fails_part_way_says_so_and_for_how_long(monkeypatch, capsys):
-    """The rewrite's one write failed: the run says so, and says the tab
-    was not cleared first."""
+def test_a_write_that_fails_says_so_and_for_how_long(monkeypatch, capsys):
+    """The poll's one write failed: the run says so, that the call is
+    applied whole or not at all, and that it is not retried."""
     world = wnba_world()
-    world.spreadsheet.tabs["Play By Play"].fail_on = "update"
+    world.spreadsheet.tabs["Play By Play"].fail_on = "batch_update"
 
     with pytest.raises(RuntimeError):
         world.run(monkeypatch)
 
-    line = next(ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("Play By Play rewrite [wnba]"))
-    assert "FAILED" in line and "Nothing is cleared first" in line
+    line = next(ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("Play By Play write [wnba]"))
+    assert "FAILED" in line and "applied whole or not at all" in line and "not retried" in line
 
 
 class TestOnlyTheLaterLeagueIsRefusedASharedSheet:

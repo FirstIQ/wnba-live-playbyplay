@@ -121,7 +121,7 @@ def test_wnba_poll_is_pinned(monkeypatch, dispatch_token):
         ["406", TODAY, "IN @ LA", 1, "9:15", 555, "Indiana Fever", 1, 0, "Fever Guard makes free throw 1 of 2", "Y"],
     ]
     assert world.spreadsheet.tabs["Play By Play"].ops == [
-        "get_all_values", "get_all_values", "update:A1:K12", "get_all_values"]
+        "get_all_values", "get_all_values", "batch_update", "get_all_values"]
 
     # One first-basket row per game, appended once.
     assert world.tab("Live First Basket") == [
