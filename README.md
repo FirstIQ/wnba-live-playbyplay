@@ -62,9 +62,13 @@ nothing.
 
 What it reports per league: whether the service account can **edit** the
 sheet (asked of Drive, without writing), each tab it would create, each
-`Live First Basket` row, each new `Play By Play` row with the rewrite's row
-counts and the tab's grid size, and each dispatch a real run would send if
-it has the dispatch token.
+`Live First Basket` row, the one `Play By Play` batchUpdate a real run would
+send (every request, then the same rows game by game) and whether the clock
+window would allow it now, and each dispatch a real run would send if it
+has the dispatch token. For the `Play By Play` tab it also reports, on
+every dry run, whether **every game in the tab is one block** (a split game
+is never written; see below) and which rows hold **data outside columns
+A:K** (new games are appended below the last row with data in any column).
 
 Three locks keep it from writing: the script branches around every write,
 the Sheets client refuses anything but a read (`sheets.authorize(read_only=True)`),
@@ -133,18 +137,18 @@ stops and the tracker quietly goes back to depending on the cron alone.
   step ends red. Deciding still fails open: `should_poll()` wraps its whole
   body so a bad scoreboard means "poll", not a crash; keep it that way when
   editing.
-- **Sheets refuses a write past a tab's grid; it does not grow the tab.**
-  So the tab is grown (by what it needs plus 5,000 rows) *before* the
-  rewrite; if growing fails the run stops with the tab untouched.
+- **Sheets refuses a `values.update` past a tab's grid.** `Play By Play`
+  is no longer written that way: its batchUpdate grows the grid itself
+  (`insertDimension`, `appendCells`), in the same call.
 - **One writer at a time on `Play By Play`, by the clock (UTC).** This
   watcher may change the tab only from **15:00 to 10:00** the next day;
   `bball-bots`' morning job only from **10:30 to 14:45**; nobody from 10:00
   to 10:30 or 14:45 to 15:00. The two repos cannot share a lock, and a
-  retried full-tab write would erase a row the other writer added between
-  the commit and the retry. The clock is checked immediately before each
+  swap built from row numbers the other writer has since moved deletes
+  another game's rows. The clock is checked immediately before each
   write, and a write is started only if it and every retry `sheets.py`
-  could make of it (up to 379s, 439s when the grid must grow) finish inside
-  the window. It holds for every run, `workflow_dispatch` included.
+  could make of it finish inside the window: 60s for the poll's
+  batchUpdate (a POST, never retried), 439s for creating the tab. It holds for every run, `workflow_dispatch` included.
   Outside the window a poll still reads, captures and dispatches, but
   changes nothing in the tab: it logs a `::warning::`, holds back grading
   for the games it could not write, and the next poll inside the window
@@ -156,23 +160,37 @@ stops and the tracker quietly goes back to depending on the cron alone.
   say whether a real run could write now. The other tabs (`Live First
   Basket`, the two dispatch logs) are not covered: only this watcher
   writes them, and they are appended (a POST, never retried).
-- **The `Play By Play` rewrite is one write, with no `clear()`.** A single
-  `values.update` (RAW) of `A1:K{n}`, `n` the larger of the rows the tab had
-  and the rows written, carries the header, every row, and blank rows over
-  any old rows below the new end. Every row is exactly 11 cells, padded
-  with `""`: Sheets keeps a cell a write leaves out and clears only on `""`.
-  Sheets applies it whole or not at all, so a
-  run that dies mid-write leaves the tab as it was or fully rewritten, never
-  empty. Kept rows are cut to the 11 header columns (a stray cell in column L
-  would otherwise make Sheets refuse the write), and rows blank in A:K are
-  dropped. Each Sheets request times out after 60s and is retried (GET/PUT
-  only), and a poll is stopped after 20 minutes (`POLL_TIMEOUT_SECONDS`), so
-  a hung request cannot hold the other league. The NBA has about four times
-  the WNBA's games, so each rewrite logs one line to measure it:
-  `Play By Play rewrite [nba]: wrote N data row(s) (K kept, U for G updated
-  game(s)); read back N; the write took X.XXs, Y.YYs in all.`
-  A rewrite that fails logs `Play By Play rewrite [nba]: FAILED ...` before
-  the error.
+- **`Play By Play` gets one `batchUpdate` per poll, of only the games
+  that changed** (`pbp_rows.py`; plan Step 2). No full-tab write, no
+  `clear()`. It is built from a re-read of the tab taken just before it:
+  - a game already in the tab: its block is deleted and the new rows are
+    inserted at the same place; swaps are ordered bottom-up, so one never
+    moves the rows of the next;
+  - a new game: `appendCells` (`fields: "userEnteredValue"`), which Sheets
+    puts after the last row with data in **any** column;
+  - a game whose rows are **not one block**: not written, ever, and an
+    `::error::` asks for a manual repair (keep one block, delete the rest).
+    Deleting a range would take other games' rows. Nothing repairs it
+    automatically; the morning job refuses it too.
+
+  Cells are typed as before (numbers as numbers, text as text, never a
+  formula). Sheets applies the batch whole or not at all. It is a POST, so
+  `sheets.py` never sends it twice: if Google applies it and then errors,
+  the run ends red and the next poll re-reads the tab and finds the games
+  already written. Rows of other games are not rewritten, moved or
+  re-typed; blank rows and notes elsewhere in the tab are left alone.
+  After the write the tab is read back and checked **by content**: each
+  written game is one block of exactly the rows sent, and every other
+  game's rows read as before. A mismatch is an `::error::`, never a retry.
+  `find_event_rows` and `build_requests` are ported from `bball-bots`
+  (`SCRIPTS/wnba_playbyplay_tab.py`); change both together. Each poll logs
+  one line to measure it:
+  `Play By Play write [nba]: S swapped, A appended game(s), R row(s) sent;
+  read back N data row(s), check passed; the write took X.XXs, Y.YYs in all.`
+  A write that fails logs `Play By Play write [nba]: FAILED ...` before
+  the error. Each Sheets request times out after 60s (GET/PUT are retried),
+  and a poll is stopped after 20 minutes (`POLL_TIMEOUT_SECONDS`), so a hung
+  request cannot hold the other league.
 - **The scoreboard is "today" in Eastern time.** After midnight ET a late
   game drops off both the gate and the poll. Openings are captured within
   minutes of the tip, so this only shortens the retries for a late West

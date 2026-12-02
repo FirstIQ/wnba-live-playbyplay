@@ -4,9 +4,11 @@ LIVE PLAY BY PLAY -- who may change the 'Play By Play' tab, by the clock.
 Two writers change each league's 'Play By Play' tab: this watcher, and
 bball-bots' morning job (SCRIPTS/wnba_playbyplay_tab.py). They are in
 different repositories, so no GitHub concurrency group can keep them apart,
-and Sheets has no conditional write. A full-tab write that Google commits
-and then answers with a 503 is sent again by sheets.py, from the same
-body: if the other writer added a row in between, the replay erases it.
+and Sheets has no conditional write. The watcher swaps a game's rows by
+row NUMBER (pbp_rows.py), from a read taken moments before: if the other
+writer moved rows in between, the swap deletes another game's rows. (Step
+1's full-tab PUT had a second hazard, a retry replayed over the other
+writer's new row; Step 2 sends no PUT to the tab.)
 
 So the tab is owned by time of day (UTC), and each writer checks the clock
 in code immediately before it writes:

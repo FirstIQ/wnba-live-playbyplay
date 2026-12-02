@@ -8,7 +8,7 @@ the main pipeline, so both are drawing on the same quota bucket.
 That matters more here than anywhere else in the system. This is the most
 quota-hungry component by a wide margin: it polls every 5 minutes for
 ~4.4 hours during game windows, and each poll does a full get_all_values()
-on four tabs plus a whole-tab rewrite of Play By Play. Everything else in
+on four tabs plus a write of Play By Play. Everything else in
 the system runs a handful of times a day.
 
 The main pipeline learned this the hard way on 2026-08-27, when a 429 on

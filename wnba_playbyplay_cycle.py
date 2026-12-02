@@ -64,12 +64,12 @@ WATCHER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wnba_playbyp
 #
 # 20 minutes. One Sheets request can take up to about 6 minutes before it
 # gives up (sheets.py: 5 attempts of up to 60s each, plus about 75s of
-# backoff), and a poll that rewrites the tab sends about a dozen retryable
+# backoff), and a poll that writes the tab sends about a dozen retryable
 # requests, so a poll in which Sheets keeps failing can exceed any ceiling
 # that is not hours long. The ceiling is therefore only a guard against a
 # stuck poll, not a bound on a slow one. Stopping a poll is safe: the
-# rewrite is one write with no clear() before it, so a poll cut off
-# mid-write leaves the tab as it was or fully rewritten, never empty.
+# Play By Play write is one batchUpdate, applied whole or not at all, so a
+# poll cut off mid-write leaves the tab as it was or fully written.
 #
 # live-playbyplay.yml's job limit allows for both leagues hitting this in
 # the final cycle (265 + 2 x 20 minutes) and still running the hand-off.
@@ -105,8 +105,8 @@ def poll():
             ).returncode
         except subprocess.TimeoutExpired:
             print(f"The {league.name} poll was stopped after {POLL_TIMEOUT_SECONDS}s without finishing. "
-                  f"Its 'Play By Play' rewrite is a single write, so the tab is as it was or fully "
-                  f"rewritten; the next poll picks up anything it missed.")
+                  f"Its 'Play By Play' write is a single batchUpdate, so the tab is as it was or fully "
+                  f"written; the next poll picks up anything it missed.")
             code = 1
         except Exception as e:
             print(f"Could not start the {league.name} poll: {type(e).__name__}")
