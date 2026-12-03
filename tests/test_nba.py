@@ -226,14 +226,14 @@ def test_a_crash_never_prints_a_sheet_id(monkeypatch, nba, capsys):
     assert NBA_TEST_SHEET not in err
 
 
-def test_the_rewrite_logs_its_row_counts_and_how_long_it_took(monkeypatch, nba, capsys):
-    """Each poll rewrites the whole tab in one write, and the NBA has about
-    four times the WNBA's games. The first NBA night is measured here."""
+def test_the_write_logs_its_row_counts_and_how_long_it_took(monkeypatch, nba, capsys):
+    """Each poll sends one batchUpdate of the games that changed, and the NBA
+    has about four times the WNBA's games. The first NBA night is measured
+    here."""
     nba_world().run(monkeypatch)
     out = capsys.readouterr().out
-    line = next(ln for ln in out.splitlines() if ln.startswith("Play By Play rewrite [nba]"))
-    assert "wrote 5 data row(s)" in line
-    assert "2 kept" in line and "3 for 1 updated game(s)" in line
-    assert "read back 5" in line
+    line = next(ln for ln in out.splitlines() if ln.startswith("Play By Play write [nba]"))
+    assert "0 swapped, 1 appended game(s), 3 row(s) sent" in line
+    assert "read back 5 data row(s), check passed" in line
     import re
     assert re.search(r"the write took \d+\.\d\ds", line) and re.search(r"\d+\.\d\ds in all", line)

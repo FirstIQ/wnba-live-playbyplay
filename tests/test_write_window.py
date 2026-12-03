@@ -22,6 +22,7 @@ import leagues
 import sheets
 import write_window
 import wnba_playbyplay_live as live
+from harness import CommittedThenFailed
 from test_rewrite_safety import EARLIER, STALE_CAPTURE, TODAYS_ROWS, pbp, poll_world
 
 GRADING = "https://api.github.com/repos/FirstIQ/bball-bots/actions/workflows/live-grading.yml/dispatches"
@@ -84,15 +85,16 @@ def test_the_clock_is_read_in_utc_whatever_zone_it_comes_in():
 
 
 def test_the_write_budget_covers_every_retry_sheets_can_make():
-    """5 attempts of up to 60s plus 5+10+20+40s of backoff (+1s jitter
-    each) for the PUT; one 60s POST more when the grid is grown first."""
+    """Step 2: the poll's write is ONE batchUpdate, a POST that sheets.py
+    never retries: 60s. Creating the tab is a POST plus its header, a PUT
+    retried 5 times with 5+10+20+40s of backoff (+1s jitter each)."""
     assert sheets.worst_case_seconds(retried=True) == 5 * 60 + (5 + 10 + 20 + 40) + 4
     assert sheets.worst_case_seconds(retried=False) == 60
-    assert live.PBP_REWRITE_BUDGET_SECONDS == 379
-    assert live.PBP_GROW_AND_REWRITE_BUDGET_SECONDS == 439
+    assert live.PBP_WRITE_BUDGET_SECONDS == 60
+    assert live.PBP_CREATE_BUDGET_SECONDS == 439
     # A write started at the last allowed moment, and all its retries, end
     # before the margin does: the morning job never starts on top of it.
-    assert live.PBP_GROW_AND_REWRITE_BUDGET_SECONDS < 30 * 60
+    assert live.PBP_CREATE_BUDGET_SECONDS < 30 * 60
 
 
 @pytest.mark.parametrize("when, budget, allowed", [
@@ -127,7 +129,7 @@ def test_outside_its_window_the_watcher_changes_nothing_in_the_tab(monkeypatch, 
     assert world.tab("Play By Play") == before
     out = capsys.readouterr().out
     assert out.count("::warning::") == 1, out  # one loud line, not one per check
-    assert "::warning::WNBA: NOT rewriting 'Play By Play'" in out
+    assert "::warning::WNBA: NOT writing 'Play By Play'" in out
     assert "outside this watcher's window" in out
 
 
@@ -141,38 +143,40 @@ def test_the_next_poll_inside_the_window_does_the_work(monkeypatch):
     assert world.tab("Play By Play") == [live.PBP_HEADER, *EARLIER, *TODAYS_ROWS]
 
 
-def test_a_write_is_not_started_when_its_retries_could_run_past_10_utc(monkeypatch, capsys):
+def test_a_write_is_not_started_when_it_could_run_past_10_utc(monkeypatch, capsys):
     before = [live.PBP_HEADER, *EARLIER]
     world = poll_world(before)
-    clock(monkeypatch, at(9, 55))  # 300s left; the rewrite may take 379s
+    clock(monkeypatch, at(9, 59, 30))  # 30s left; the batchUpdate may take 60s
 
     world.run(monkeypatch)
 
     assert pbp(world).writes == []
     assert world.tab("Play By Play") == before
-    assert "closes in 300s" in capsys.readouterr().out
+    assert "closes in 30s" in capsys.readouterr().out
 
 
-def test_growing_the_grid_counts_toward_the_budget(monkeypatch):
-    """At 09:53:00 the rewrite alone (379s) fits but growing the grid first
-    (60s more) does not: neither the grid nor the rows change."""
+def test_a_full_grid_adds_nothing_to_the_budget(monkeypatch):
+    """Step 2: the batchUpdate grows the grid itself (insertDimension,
+    appendCells); there is no separate resize to budget for. At 09:59:00,
+    with exactly 60s left, a poll whose new rows overflow the grid still
+    writes them, in one call."""
     before = [live.PBP_HEADER, *EARLIER]
     world = poll_world(before)
-    pbp(world).row_count = len(before)  # full: the rewrite must grow it
-    clock(monkeypatch, at(9, 53, 0))
+    pbp(world).row_count = len(before)  # full
+    clock(monkeypatch, at(9, 59, 0))
 
     world.run(monkeypatch)
 
-    assert pbp(world).writes == []
-    assert pbp(world).row_count == len(before)
+    assert pbp(world).writes == ["batch_update"]
+    assert world.tab("Play By Play") == [live.PBP_HEADER, *EARLIER, *TODAYS_ROWS]
 
 
 def test_the_clock_is_read_again_immediately_before_the_write(monkeypatch):
     """The poll started at 09:40 UTC, with plenty of time. By the write
-    call it is 09:58: the write is not started."""
+    call it is 09:59:30: the write is not started."""
     before = [live.PBP_HEADER, *EARLIER]
     world = poll_world(before)
-    times = iter([at(9, 40), at(9, 58), at(9, 58), at(9, 58)])
+    times = iter([at(9, 40), at(9, 59, 30), at(9, 59, 30), at(9, 59, 30)])
     monkeypatch.setattr(live, "utc_now", lambda: next(times))
 
     world.run(monkeypatch)
@@ -244,7 +248,7 @@ def test_a_dry_run_is_never_blocked_and_says_what_the_window_would_do(monkeypatc
     world.run(monkeypatch)
 
     out = capsys.readouterr().out
-    assert "DRY RUN: would rewrite 'Play By Play'" in out
+    assert "DRY RUN: would send ONE batchUpdate to 'Play By Play'" in out
     assert "DRY RUN: the clock window (15:00 to 10:00 UTC) would NOT allow this write now" in out
     assert pbp(world).writes == []
 
@@ -297,13 +301,29 @@ def test_a_replayed_full_tab_put_never_erases_the_other_writers_row(monkeypatch,
         assert tab == [live.PBP_HEADER, *EARLIER, *TODAYS_ROWS]
 
 
-def test_control_without_the_window_check_the_test_above_fails(monkeypatch):
-    """The same race with the watcher's window check removed: the watcher
-    writes at 12:00 UTC, the morning job writes in between, and the replay
-    erases its row. So the test above can fail, and does without Step 0."""
+def test_step_2_sends_no_put_so_there_is_no_replay_to_erase_the_row(monkeypatch):
+    """This was the control of the test above: with the window check removed,
+    the watcher's full-tab PUT committed, Google answered 503, the morning
+    job wrote, and sheets.py's replay of the PUT erased its row.
+
+    Step 2 removed that PUT: the watcher writes the tab with ONE batchUpdate,
+    a POST, which sheets.py never sends twice. So even with the window check
+    removed, a batch that commits and then errors is not replayed, and the
+    row the morning job wrote in between survives. What Step 2 still needs
+    the window for is the stale-row-number race: see
+    tests/test_row_writes.py (a higher block shrinks between the read and
+    the swap), whose control fails without the window."""
     monkeypatch.setattr(live, "pbp_window_check", lambda *args, **kwargs: True)
+    world = poll_world([live.PBP_HEADER, *EARLIER, *STALE_CAPTURE])
+    tab = pbp(world)
+    tab.commit_then_fail_on = "batch_update"
+    tab.after_batch_commit = lambda: tab.values.append(list(MORNING_ROW))
+    clock(monkeypatch, at(12, 0))
 
-    tab, morning_wrote = run_the_race(monkeypatch, at(12, 0))
+    with pytest.raises(CommittedThenFailed):
+        world.run(monkeypatch)
 
-    assert morning_wrote
-    assert MORNING_ROW not in tab
+    assert not any(op.startswith("update") for op in tab.ops), "a values.update reached the tab"
+    assert len(tab.batches) == 1, "the batchUpdate was sent twice"
+    assert MORNING_ROW in world.tab("Play By Play")
+    assert world.tab("Play By Play") == [live.PBP_HEADER, *EARLIER, *TODAYS_ROWS, MORNING_ROW]

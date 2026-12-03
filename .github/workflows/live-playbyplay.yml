@@ -32,9 +32,9 @@ permissions:
 
 concurrency:
   # Never let two of these loops write to the shared Google Sheets at the
-  # same time -- each poll rewrites the whole Play By Play tab in one write
-  # (no clear()) from what it read moments before, so two interleaved
-  # rewrites could each drop the other's rows.
+  # same time -- each poll swaps games in the Play By Play tab by row
+  # number, from what it read moments before, so two interleaved polls
+  # could delete each other's rows.
   # Queue (don't cancel) so a later firing just waits its turn instead of
   # losing the run outright.
   #

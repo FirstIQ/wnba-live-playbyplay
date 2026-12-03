@@ -77,15 +77,21 @@ def pbp(world):
     return world.spreadsheet.tabs["Play By Play"]
 
 
-@pytest.mark.parametrize("failing", ["*", "update"], ids=["every-write-fails", "every-update-fails"])
+@pytest.mark.parametrize("failing", ["*", "update", "batch_update"],
+                         ids=["every-write-fails", "every-update-fails", "every-batch-fails"])
 def test_failed_write_keeps_earlier_days(monkeypatch, failing):
-    """'*': every write to the tab fails, whichever call the rewrite uses.
+    """'*': every write to the tab fails, whichever call the write uses.
     'update': every update() fails but clear() and resize() still work --
-    the case that used to empty the tab."""
+    the case that used to empty the tab. Step 2 sends no update(), so its
+    write goes through. 'batch_update': Step 2's one call fails."""
     before = [live.PBP_HEADER, *EARLIER]
     world = poll_world(before)
     pbp(world).fail_on = failing
 
+    if failing == "update":
+        world.run(monkeypatch)
+        assert world.tab("Play By Play") == [live.PBP_HEADER, *EARLIER, *TODAYS_ROWS]
+        return
     with pytest.raises((Exception, SystemExit)):
         world.run(monkeypatch)
 
@@ -116,19 +122,25 @@ def test_rewrite_that_shrinks_leaves_no_stale_rows(monkeypatch):
 
 def test_stray_cell_in_column_L_does_not_empty_the_tab(monkeypatch):
     """Somebody typed a note in L. gspread pads every row to 12 cells; the
-    rewrite must still write 11 and must still succeed."""
+    write must still send 11-cell rows, succeed, and leave the note."""
     noted = [*EARLIER[0], "note"]
     world = poll_world([live.PBP_HEADER, noted, EARLIER[1]])
 
     world.run(monkeypatch)
 
     assert [r[:11] for r in world.tab("Play By Play")] == [live.PBP_HEADER, *EARLIER, *TODAYS_ROWS]
-    sent = pbp(world).sent
-    assert sent, "the rewrite sent nothing"
-    assert all(widest <= len(live.PBP_HEADER) for _, widest in sent), sent
+    assert world.tab("Play By Play")[1] == noted
+    batches = pbp(world).batches
+    assert batches, "the write sent nothing"
+    widths = [len(r["values"]) for batch in batches for req in batch for body in req.values()
+              for r in body.get("rows", [])]
+    assert widths and all(w == len(live.PBP_HEADER) for w in widths), widths
 
 
-def test_blank_rows_between_games_are_not_kept(monkeypatch):
+def test_blank_rows_between_games_are_left_alone(monkeypatch):
+    """Step 1 rewrote the tab and dropped them. Step 2 writes only the games
+    that changed: a blank row between two other games is not touched, and a
+    new game goes after the last row with data, not into the gap."""
     world = poll_world([live.PBP_HEADER, *EARLIER_TOO, [""] * 11, *EARLIER]).run(monkeypatch)
 
-    assert world.tab("Play By Play") == [live.PBP_HEADER, *EARLIER_TOO, *EARLIER, *TODAYS_ROWS]
+    assert world.tab("Play By Play") == [live.PBP_HEADER, *EARLIER_TOO, [""] * 11, *EARLIER, *TODAYS_ROWS]
