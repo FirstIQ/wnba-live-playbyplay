@@ -15,7 +15,7 @@ import pytest
 import wnba_playbyplay_live as live
 from harness import STAMP, TODAY, World, event, play, summary, team
 
-WNBA_SHEET = "1cHokxmusavnAfYr0DqJkNSWZ7Eb8_74L5YGAdleGAuQ"
+from conftest import WNBA_TEST_SHEET as WNBA_SHEET
 
 ATL = team("20", "Atlanta Dream", "ATL")
 CON = team("18", "Connecticut Sun", "CONN")

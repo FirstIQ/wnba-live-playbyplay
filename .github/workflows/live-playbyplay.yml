@@ -116,6 +116,7 @@ jobs:
           FIRSTIQ_DRY_RUN: "true"
           GOOGLE_CREDENTIALS_PATH: ${{ runner.temp }}/gcreds.json
           NBA_SPREADSHEET_ID: ${{ secrets.NBA_SPREADSHEET_ID }}
+          WNBA_SPREADSHEET_ID: ${{ secrets.WNBA_SPREADSHEET_ID }}
         run: python wnba_playbyplay_cycle.py poll
 
       # "Opening plays" -- everything up to the point where BOTH teams have
@@ -134,6 +135,7 @@ jobs:
           GOOGLE_CREDENTIALS_PATH: ${{ runner.temp }}/gcreds.json
           MAIN_PIPELINE_DISPATCH_TOKEN: ${{ secrets.MAIN_PIPELINE_DISPATCH_TOKEN }}
           NBA_SPREADSHEET_ID: ${{ secrets.NBA_SPREADSHEET_ID }}
+          WNBA_SPREADSHEET_ID: ${{ secrets.WNBA_SPREADSHEET_ID }}
         run: |
           # ~265 minutes is a ceiling, not a target. The loop normally ends
           # earlier, when the gate says the slate is over -- see below.

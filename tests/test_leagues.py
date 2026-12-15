@@ -11,10 +11,16 @@ have to be exactly what the script had hardcoded before.
 """
 
 import dataclasses
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
 import leagues
+from conftest import WNBA_TEST_SHEET
 
 
 class TestResolve:
@@ -50,7 +56,7 @@ class TestWnbaIsUnchanged:
 
     def test_sheet_and_feeds(self):
         wnba = leagues.WNBA
-        assert wnba.spreadsheet_id == "1cHokxmusavnAfYr0DqJkNSWZ7Eb8_74L5YGAdleGAuQ"
+        assert wnba.spreadsheet_id == WNBA_TEST_SHEET  # from WNBA_SPREADSHEET_ID (conftest.py)
         assert wnba.scoreboard_url("20260917") == \
             "https://site.api.espn.com/apis/site/v2/sports/basketball/wnba/scoreboard?dates=20260917"
         assert wnba.summary_url("401") == \
@@ -92,7 +98,7 @@ class TestNba:
             "Golden State Warriors", "New Orleans Pelicans", "New York Knicks",
             "San Antonio Spurs", "Utah Jazz", "Washington Wizards")} == {"GS", "NO", "NY", "SA", "UTAH", "WSH"}
 
-    def test_the_sheet_id_is_not_in_the_repo(self):
+    def test_the_nba_sheet_id_is_not_in_the_repo(self):
         """It comes from NBA_SPREADSHEET_ID; the tests run without it
         (conftest.py), and test_nba.py covers what a bad one does."""
         assert leagues.NBA.spreadsheet_id == ""
@@ -121,3 +127,31 @@ def test_no_team_plays_in_both_leagues():
     """The team filter is the last guard against one league's game landing
     in the other league's sheet."""
     assert not (leagues.WNBA.real_teams & leagues.NBA.real_teams)
+
+
+class TestNoSheetIdIsWrittenHere:
+    """This repo is public, and the tracker sheets hold the paid picks. Both
+    IDs come from the environment (deep audit 2, H8)."""
+
+    def test_no_league_has_a_sheet_id_literal(self):
+        source = (Path(leagues.__file__)).read_text()
+        assert not re.search(r'spreadsheet_id\s*=\s*["\'][A-Za-z0-9_-]{25,}["\']', source)
+
+    def test_the_wnba_reads_its_id_from_the_environment(self):
+        assert _wnba_id({"WNBA_SPREADSHEET_ID": "wnba-env-sheet-0123456789abcdefABCDEF"}) == \
+            "wnba-env-sheet-0123456789abcdefABCDEF"
+
+    def test_without_it_the_wnba_has_no_id_and_is_refused(self):
+        assert _wnba_id({}) == ""
+        empty = dataclasses.replace(leagues.WNBA, spreadsheet_id="")
+        assert leagues.sheet_problem(empty) == "no sheet ID is configured"
+
+
+def _wnba_id(extra_env):
+    """leagues.WNBA's ID in a fresh process, so the module is read again
+    with this environment and the one under test is left alone."""
+    env = {k: v for k, v in os.environ.items() if k != "WNBA_SPREADSHEET_ID"}
+    env.update(extra_env)
+    out = subprocess.run([sys.executable, "-c", "import leagues; print(leagues.WNBA.spreadsheet_id)"],
+                         cwd=Path(leagues.__file__).parent, env=env, capture_output=True, text=True, check=True)
+    return out.stdout.rstrip("\n")
