@@ -100,7 +100,13 @@ def _league(team_abbr, **settings):
 WNBA = _league(
     key="wnba",
     name="WNBA",
-    spreadsheet_id="1cHokxmusavnAfYr0DqJkNSWZ7Eb8_74L5YGAdleGAuQ",
+    # From the environment (the WNBA_SPREADSHEET_ID secret in
+    # live-playbyplay.yml), never written here: this repo is public and the
+    # sheet holds the paid picks (deep audit 2, H8). With no ID a WNBA poll
+    # stops before it fetches or opens anything (sheet_problem()), and a
+    # cycle that polls only the NBA still ends red (wnba_playbyplay_cycle.py).
+    # Taken exactly as given, never trimmed, like the NBA's below.
+    spreadsheet_id=os.environ.get("WNBA_SPREADSHEET_ID", ""),
     sport_path="basketball/wnba",
     league_slug="wnba",
     # 10-minute quarters: 60-420 seconds left is 3-9 minutes in.
@@ -119,11 +125,10 @@ WNBA = _league(
 NBA = _league(
     key="nba",
     name="NBA",
-    # Not written here yet. Both tracker sheets open for anyone who has
-    # their ID, and this repo is public, so the NBA sheet's ID waits for
-    # the owner's say. Until then it comes from the environment (the
-    # NBA_SPREADSHEET_ID secret in live-playbyplay.yml); with neither, an
-    # NBA run stops before it fetches or opens anything -- see sheet_problem().
+    # Not written here, like the WNBA's: this repo is public. It comes from
+    # the environment (the NBA_SPREADSHEET_ID secret in
+    # live-playbyplay.yml); without it, an NBA run stops before it fetches
+    # or opens anything -- see sheet_problem().
     # Taken exactly as given, never trimmed: GitHub masks a secret in the
     # logs by its exact value, so a tidied copy would print unmasked.
     spreadsheet_id=os.environ.get("NBA_SPREADSHEET_ID", ""),
@@ -176,7 +181,7 @@ def sheet_problem(league):
 
     That check runs one way only: a league is refused when a league EARLIER
     in ALL already has the same sheet. So a wrong NBA ID stops the NBA and
-    never the WNBA, whose ID is written above."""
+    never the WNBA, which comes first."""
     if not league.spreadsheet_id:
         return "no sheet ID is configured"
     if not _SHEET_ID.fullmatch(league.spreadsheet_id):

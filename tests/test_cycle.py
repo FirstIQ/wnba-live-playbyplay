@@ -9,6 +9,7 @@ must start ONE successor however many leagues still have games.
     pip install pytest && python -m pytest tests/ -q
 """
 
+import dataclasses
 import os
 import subprocess
 import sys
@@ -141,6 +142,26 @@ class TestPoll:
         assert [c["league"] for c in calls] == ["wnba", "nba"]
         assert "::error::" in capsys.readouterr().out
 
+    @pytest.mark.parametrize("sheet_id", ["", "https://docs.google.com/spreadsheets/d/x/edit"])
+    def test_a_league_not_polled_still_fails_the_run_without_a_good_sheet_id(
+            self, monkeypatch, runs, sheet_id, capsys):
+        """Out of its season a league is never polled, so a missing ID would
+        stay hidden until its first game. Each cycle that polls says so and
+        ends the run red, and the other league is still polled (deep audit
+        2, H8: the WNBA's ID moved to a secret in its off-season)."""
+        calls, _ = runs
+        monkeypatch.setattr(leagues, "ALL", (dataclasses.replace(leagues.WNBA, spreadsheet_id=sheet_id), leagues.NBA))
+        relevant(monkeypatch, wnba=False, nba=True)
+        assert cycle.poll() == 1
+        assert [c["league"] for c in calls] == ["nba"]
+        out = capsys.readouterr().out
+        assert "::error::WNBA" in out and "WNBA_SPREADSHEET_ID" in out
+
+    def test_a_league_not_polled_with_a_good_sheet_id_is_quiet(self, monkeypatch, runs, capsys):
+        relevant(monkeypatch, wnba=False, nba=True)
+        assert cycle.poll() == 0
+        assert "::error::" not in capsys.readouterr().out
+
     def test_a_dry_run_looks_at_every_league_whatever_the_gate_says(self, monkeypatch, runs):
         calls, _ = runs
         monkeypatch.setenv("FIRSTIQ_DRY_RUN", "true")
@@ -233,15 +254,18 @@ class TestWorkflow:
             "FIRSTIQ_DRY_RUN": "true",
             "GOOGLE_CREDENTIALS_PATH": "${{ runner.temp }}/gcreds.json",
             "NBA_SPREADSHEET_ID": "${{ secrets.NBA_SPREADSHEET_ID }}",
+            "WNBA_SPREADSHEET_ID": "${{ secrets.WNBA_SPREADSHEET_ID }}",
         }
         assert self.steps[self.DRY]["run"] == "python wnba_playbyplay_cycle.py poll"
         # Nor through the job or the workflow, which every step inherits.
         assert self.job["env"] == {"PYTHONUNBUFFERED": "1"}
         assert "env" not in self.workflow
 
-    def test_the_loop_gets_the_nba_sheet_id_and_the_dispatch_token(self):
+    def test_the_loop_gets_both_sheet_ids_and_the_dispatch_token(self):
         assert set(self.steps[self.LOOP]["env"]) == {
-            "GOOGLE_CREDENTIALS_PATH", "MAIN_PIPELINE_DISPATCH_TOKEN", "NBA_SPREADSHEET_ID"}
+            "GOOGLE_CREDENTIALS_PATH", "MAIN_PIPELINE_DISPATCH_TOKEN", "NBA_SPREADSHEET_ID",
+            "WNBA_SPREADSHEET_ID"}
+        assert self.steps[self.LOOP]["env"]["WNBA_SPREADSHEET_ID"] == "${{ secrets.WNBA_SPREADSHEET_ID }}"
 
     def test_the_loop_polls_through_the_cycle_not_one_league_directly(self):
         loop = self.steps[self.LOOP]["run"]

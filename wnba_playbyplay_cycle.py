@@ -95,6 +95,14 @@ def poll():
     for league in leagues.ALL:
         if not dry_run and not gate.should_poll(league):
             print(f"--- {league.name}: nothing relevant right now -- not polled this cycle.")
+            # A league out of season is never polled, so a missing or bad
+            # sheet ID would stay hidden until its first game. Say so now
+            # and end the run red; the other league is still polled.
+            problem = leagues.sheet_problem(league)
+            if problem:
+                failed.append(league.name)
+                print(f"::error::{league.name}: {problem}. Set the {league.key.upper()}_SPREADSHEET_ID "
+                      f"secret (README, Required secrets); its next game will not be captured without it.")
             continue
         print(f"--- {league.name} ---", flush=True)
         try:

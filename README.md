@@ -58,7 +58,8 @@ nothing.
   a live run nor blocks one.
 - **Locally:** `FIRSTIQ_DRY_RUN=1 FIRSTIQ_LEAGUE=nba python wnba_playbyplay_live.py`
   (or `--dry-run`). It still needs the service account file, to read, and
-  for the NBA `NBA_SPREADSHEET_ID` in the environment.
+  the league's sheet ID in the environment (`WNBA_SPREADSHEET_ID` or
+  `NBA_SPREADSHEET_ID`).
 
 What it reports per league: whether the service account can **edit** the
 sheet (asked of Drive, without writing), each tab it would create, each
@@ -104,6 +105,7 @@ cold-start path, not an hourly dependency.
 | Secret | Required? | What it does |
 |---|---|---|
 | `GOOGLE_CREDENTIALS_JSON` | **Yes** | Service account JSON. The account needs **Editor** on both tracker sheets; a dry run reports whether it has it. Without the secret the run fails. |
+| `WNBA_SPREADSHEET_ID` | **Yes, for the WNBA** | The WNBA tracker sheet's ID. It is not written in `leagues.py`: this repo is public and the sheet holds the paid picks. The ID alone, not the sheet's URL, with no spaces or line breaks. Without it (or if it is malformed) every WNBA poll stops before it opens anything, and any cycle that polls the NBA marks it as an error, so the run ends red even in the WNBA off-season; the NBA is unaffected. |
 | `NBA_SPREADSHEET_ID` | **Yes, for the NBA** | The NBA tracker sheet's ID. It is not written in `leagues.py` (see the note there). The ID alone, not the sheet's URL, with no spaces or line breaks. Without it (or if it is malformed, or is the WNBA sheet's) every NBA poll stops before it opens anything and the run ends red; the WNBA is unaffected. |
 | `SELF_DISPATCH_TOKEN` | Strongly recommended | Lets a run hand off to its successor. Without it, coverage ends whenever the ~265-minute loop cap is hit and nothing restarts until a scheduled firing actually lands. |
 | `MAIN_PIPELINE_DISPATCH_TOKEN` | Optional | Dispatches the private pipeline's `intraday-updates.yml` (post-tip) and `live-grading.yml` (once both teams have scored). Also used as a fallback for the handoff if `SELF_DISPATCH_TOKEN` is unset. |
